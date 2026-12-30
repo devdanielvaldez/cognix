@@ -7,11 +7,14 @@
 **A local-first autonomous coding agent for [Ollama](https://ollama.com).**
 Teams of local models, self-spawning agents, Claude Code–compatible skills, RAG and fine-tuning in one desktop app.
 
-[![CI](https://github.com/devdanielvaldez/cognix/actions/workflows/ci.yml/badge.svg)](https://github.com/devdanielvaldez/cognix/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f0a53a.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)
 ![Tauri](https://img.shields.io/badge/tauri-2-24c8db.svg)
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)
+
+<br />
+
+<img src="docs/screenshots/cognix-app.png" alt="Cognix desktop app: a Swarm plan, an agent's output, the Ollama stream panel and telemetry" width="100%" />
 
 </div>
 
@@ -94,7 +97,7 @@ pnpm tauri dev      # run the desktop app in development mode
 pnpm tauri build    # produce an installable bundle (.app/.dmg, .deb/.AppImage)
 ```
 
-Cognix is developed on macOS and checked on Linux in CI. Windows should build with Tauri's standard setup but is not tested yet.
+Cognix is developed and tested on macOS. Linux and Windows should build with Tauri's standard setup but are not tested yet.
 
 ### First run
 
@@ -127,6 +130,8 @@ Any Ollama model works. Models with native tool calling (`qwen3`, `qwen3-coder`,
 | **Agent** | Most tasks. One agent with tools that spawns sub-agents when the work calls for it. |
 | **Swarm** | Large goals that split into parts: new features, test suites, migrations. |
 | **Council** | Hard questions where a second opinion helps: architecture, debugging hypotheses, trade-offs. |
+
+<img src="docs/screenshots/cognix-swarm.png" alt="A Swarm in progress: a six-step plan, a coder agent writing a module, and the raw Ollama stream" width="100%" />
 
 ### Permissions
 
