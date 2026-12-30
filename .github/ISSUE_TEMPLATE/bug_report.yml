@@ -1,0 +1,48 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time to report a bug. Please check existing issues first.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Chat in Agent mode
+        2. Send "..."
+        3. See error
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options: [Agent, Swarm, Council, CLI, Not related to a mode]
+  - type: input
+    id: models
+    attributes:
+      label: Models
+      placeholder: "main: qwen3:8b, coder: qwen2.5-coder:7b"
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, CPU/GPU, RAM, Ollama version, Cognix version or commit
+      placeholder: "macOS 15, M2 16 GB, Ollama 0.12, main@abc1234"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Error messages, the Ollama stream panel, or relevant lines from the Ollama server log.
+      render: text

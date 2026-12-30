@@ -1,0 +1,260 @@
+<div align="center">
+
+<img src="app-icon.svg" width="88" alt="Cognix logo" />
+
+# Cognix
+
+**A local-first autonomous coding agent for [Ollama](https://ollama.com).**
+Teams of local models, self-spawning agents, Claude Code–compatible skills, RAG and fine-tuning in one desktop app.
+
+[![CI](https://github.com/devdanielvaldez/cognix/actions/workflows/ci.yml/badge.svg)](https://github.com/devdanielvaldez/cognix/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-f0a53a.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)
+![Tauri](https://img.shields.io/badge/tauri-2-24c8db.svg)
+![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)
+
+</div>
+
+---
+
+Cognix reads your code, edits files, runs commands and checks its own work, all on your machine. It assigns a different local model to each role (coder, reasoner, architect, judge…), so you can combine models on tasks that a single small model can't handle. You can teach it your own documents with RAG and fine-tune models on your data without leaving the app.
+
+Your code doesn't leave your computer. The only exception is an optional escalation to Claude Code, which is **off by default** and shows up in the chat every time it's used.
+
+## Contents
+
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Getting started](#getting-started)
+- [Choosing models](#choosing-models)
+- [Usage](#usage)
+- [Skills and agent templates](#skills-and-agent-templates)
+- [Knowledge (RAG)](#knowledge-rag)
+- [Forge: training on your data](#forge-training-on-your-data)
+- [Claude Code escalation (optional)](#claude-code-escalation-optional)
+- [Configuration](#configuration)
+- [Performance on CPU-only machines](#performance-on-cpu-only-machines)
+- [Project structure](#project-structure)
+- [Roadmap](#roadmap)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Features
+
+| | |
+|---|---|
+| **Autonomous agent** | Tool loop with `read_file`, `write_file`, `edit_file` (live diffs), `list_dir`, `glob`, `grep`, `bash`, `web_fetch`, `todo_write` and `remember`. It acts, verifies and summarizes. |
+| **Self-spawning agents** | The agent designs and delegates to specialized sub-agents (`spawn_agent`) with their own role, instructions, model and tools. Nesting depth is configurable. |
+| **Swarm mode** | An *Architect* turns a goal into a DAG of agents and runs independent steps in parallel. A *Reviewer* checks the result with real commands, a *Fixer* repairs failures, and a *Synthesizer* writes the final answer. |
+| **Council mode** | Several models answer independently and a *Judge* merges the best answer (mixture-of-agents). With a single model, it uses three personas instead. |
+| **Model roles** | Main, coder, reasoner, architect, judge, fast, vision and embeddings. Each role can use a different local model, and roles are assigned automatically from what you have installed. |
+| **Claude Code skills** | Loads `SKILL.md` skills and agent templates from `~/.claude` (including plugins) and your project, and injects only the relevant ones. Agents can also **write new skills** for themselves. |
+| **RAG** | Local collections with hybrid search (vectors + BM25, fused with RRF), line-aware chunking and incremental re-indexing. Agents query them as a tool, or you can attach them to every message. |
+| **Forge** | Generate datasets from your documents, save good answers with **Teach**, bake instant specialists with a Modelfile, or run real LoRA fine-tuning (MLX / Unsloth) and import the result into Ollama. |
+| **Live telemetry** | Watch the raw Ollama stream, the current stage (loading, reading the prompt, thinking, writing) with time estimates, tokens/s and a live graph of every agent. |
+| **Prompt-cache aware** | Keeps the system prompt byte-identical across turns and pre-reads it while you type, so the next answer starts from Ollama's KV cache instead of re-reading thousands of tokens. |
+| **Safety** | *Ask / Auto / Plan only* permission modes, detection of destructive commands, write protection outside the workspace, per-turn checkpoints with **undo**, and a stop button that aborts immediately. |
+| **Project memory** | Reads `COGNIX.md`, `CLAUDE.md` and `AGENTS.md`, plus a global `~/.cognix/COGNIX.md`. The `remember` tool stores durable facts. |
+| **Works with any model** | Uses native function calling when the model supports it, and a text `<tool_call>` protocol when it doesn't. Context is compacted automatically. |
+| **Headless CLI** | `cognix-cli` runs the same engine from your terminal or CI. |
+
+## How it works
+
+```mermaid
+flowchart LR
+    U([You]) --> UI[Tauri desktop app<br/>React + TypeScript]
+    UI <-->|commands / events| Core[Rust core]
+    Core --> A[Agent loop]
+    Core --> S[Swarm<br/>architect → agents → reviewer → fixer]
+    Core --> C[Council<br/>models → judge]
+    A & S & C --> T[Tools<br/>files · bash · web · skills · RAG]
+    A & S & C <-->|streaming chat, tools, thinking| O[(Ollama)]
+    T --> R[(RAG index<br/>vectors + BM25)]
+    T -.->|optional, opt-in| CC[Claude Code CLI]
+```
+
+Each turn streams events (tokens, reasoning, tool calls, diffs, plans, timings) from the Rust core to the UI. Sub-agents are nested futures inside the same turn, so the stop button cancels everything at once: in-flight requests to Ollama, running shell commands and child agents.
+
+## Getting started
+
+### Prerequisites
+
+- [Ollama](https://ollama.com/download), running (`ollama serve` or the desktop app)
+- [Rust](https://rustup.rs) 1.95 or newer
+- [Node.js](https://nodejs.org) 22+ and [pnpm](https://pnpm.io/installation)
+- The [Tauri system dependencies](https://tauri.app/start/prerequisites/) for your OS (Xcode Command Line Tools on macOS, WebKitGTK on Linux, WebView2 on Windows)
+
+### Build and run
+
+```bash
+git clone https://github.com/devdanielvaldez/cognix.git
+cd cognix
+pnpm install
+pnpm tauri dev      # run the desktop app in development mode
+pnpm tauri build    # produce an installable bundle (.app/.dmg, .deb/.AppImage)
+```
+
+Cognix is developed on macOS and checked on Linux in CI. Windows should build with Tauri's standard setup but is not tested yet.
+
+### First run
+
+1. Open **Models**. Cognix detects your RAM and acceleration and recommends a team.
+2. Click **Install & apply** on the recommended team, or pull models one by one from the curated catalog.
+3. Go back to **Chat**, choose a working folder at the top, and describe a task.
+
+## Choosing models
+
+Models load one at a time, so each one only has to fit in memory on its own, not all of them together.
+
+| Role | 8 GB | 16 GB | 32 GB | 96 GB+ |
+|---|---|---|---|---|
+| Main | `qwen3:4b` | `qwen3:8b` | `qwen3-coder:30b` | `qwen3-coder:30b` |
+| Coder | `qwen2.5-coder:7b` | `qwen2.5-coder:7b` | `qwen3-coder:30b` | `devstral:24b` |
+| Reasoner | `qwen3:4b` | `deepseek-r1:8b` | `gpt-oss:20b` | `gpt-oss:120b` |
+| Architect / Judge | = reasoner | `qwen3:8b` | `gpt-oss:20b` | `gpt-oss:120b` |
+| Fast | `llama3.2:3b` | `qwen3:4b` | `qwen3:4b` | `qwen3:4b` |
+| Vision | — | `qwen2.5vl:7b` | `qwen2.5vl:7b` | `mistral-small3.2:24b` |
+| Embeddings | `qwen3-embedding:0.6b` | `qwen3-embedding:0.6b` | `qwen3-embedding:0.6b` | `qwen3-embedding:0.6b` |
+
+Any Ollama model works. Models with native tool calling (`qwen3`, `qwen3-coder`, `gpt-oss`, `devstral`, `llama3.1`…) give the best results.
+
+## Usage
+
+### Modes
+
+| Mode | Use it for |
+|---|---|
+| **Agent** | Most tasks. One agent with tools that spawns sub-agents when the work calls for it. |
+| **Swarm** | Large goals that split into parts: new features, test suites, migrations. |
+| **Council** | Hard questions where a second opinion helps: architecture, debugging hypotheses, trade-offs. |
+
+### Permissions
+
+| Mode | Behavior |
+|---|---|
+| **Ask** (default) | Asks before every write or command. *Always allow* remembers your choice per tool. |
+| **Auto** | Runs without asking, but still asks for destructive commands or writes outside the workspace. |
+| **Plan only** | Read-only: the agent analyzes the code and proposes a step-by-step plan. |
+
+### Slash commands
+
+| Command | |
+|---|---|
+| `/swarm <goal>` | Run this message with a team of agents |
+| `/council <question>` | Ask several models and merge their answers |
+| `/plan <task>` | Analyze and plan without modifying files |
+| `/skill <name> <task>` | Use a specific skill |
+| `/undo` | Revert the files changed by the last turn |
+| `/clear` | Start a new session |
+
+Keyboard: `Enter` sends, `Shift+Enter` adds a new line, `Esc` stops the running turn. Stopped turns can be retried or edited and resent.
+
+### Headless CLI
+
+```bash
+cd src-tauri
+cargo run --bin cognix-cli -- -C ~/my-project "explain the architecture"
+cargo run --bin cognix-cli -- --auto -C ~/my-project "fix the failing tests"
+cargo run --bin cognix-cli -- --swarm --auto -C ~/my-project "add unit tests to utils"
+cargo run --bin cognix-cli -- --council "Postgres or SQLite for this app?"
+```
+
+Flags: `--swarm` / `--council` set the mode, `--auto` / `--plan` set the permissions, `-m <model>` overrides the main model, and `-C <dir>` sets the workspace. In *Ask* mode, approvals are prompted in the terminal.
+
+## Skills and agent templates
+
+Cognix speaks the Claude Code skill format, so the skills you already have work as-is. It discovers them from:
+
+- `~/.claude/skills/` and installed Claude Code plugins
+- the project's `.claude/skills/` and `.cognix/skills/`
+- `~/.cognix/skills/` (Cognix's own)
+
+For each task, only the most relevant skills are suggested to the agent, which loads the full instructions with `use_skill`. Agent templates (`~/.claude/agents/*.md`) can be passed to `spawn_agent`. In the **Skills & agents** view you can browse everything, or describe a skill and have a local model draft its `SKILL.md`.
+
+## Knowledge (RAG)
+
+Index folders or files into named collections from the **Knowledge** view. Cognix supports Markdown, plain text and 40+ programming languages, and respects `.gitignore`. Search is hybrid: cosine similarity on embeddings plus BM25, fused with reciprocal rank fusion. Agents query collections with `rag_search` and cite sources. You can also attach collections to every message automatically. Re-indexing only re-embeds the files that changed.
+
+## Forge: training on your data
+
+1. **Datasets.** Synthesize question/answer pairs from a RAG collection (self-instruct), import JSONL, or click **Teach** under any chat answer.
+2. **Specialize (instant, any machine).** Bake a system prompt and few-shot examples into a new Ollama model with a Modelfile.
+3. **LoRA fine-tuning.** Uses MLX on Apple Silicon (`pip install mlx-lm`) or Unsloth on NVIDIA GPUs. Cognix trains the adapters, fuses them and creates the Ollama model with the correct chat template.
+4. **No GPU?** Export a ready-to-run bundle for Colab or a GPU box, then import the resulting GGUF.
+
+## Claude Code escalation (optional)
+
+When enabled in **Settings**, agents get a `claude_code` tool to hand a task they are stuck on to the [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI. For example, after two failed attempts at the same bug.
+
+- It is **off by default**. The task and any files Claude Code reads are sent to Anthropic and billed to your plan or API key.
+- Every call appears in the chat and follows the current permission mode. In *Plan only* mode it runs read-only.
+- You can set the model, a per-call budget and a timeout. Edits made by Claude Code are not covered by Cognix's undo.
+
+## Configuration
+
+Settings live in `~/.cognix/config.json` and can be edited from the **Settings** view.
+
+| Key | Default | |
+|---|---|---|
+| `ollama_url` | `http://127.0.0.1:11434` | Ollama server |
+| `roles` | auto-assigned | Model per role |
+| `permission_mode` | `ask` | `ask`, `auto` or `plan` |
+| `num_ctx` | `16384` | Context window sent to Ollama |
+| `temperature` | `0.4` | Sampling temperature |
+| `keep_alive` | `15m` | How long models stay loaded |
+| `show_thinking` | `true` | Enable reasoning on models that support it |
+| `max_steps` | `40` | Tool iterations per agent |
+| `max_depth` | `2` | Levels of agents spawning agents |
+| `max_parallel` | `1` | Swarm steps run at the same time |
+| `verify` | `true` | Reviewer/fixer rounds in Swarm |
+| `council_models` | `[]` | Models in the council (empty = main, coder, reasoner) |
+| `rag_auto` | `[]` | Collections attached to every message |
+| `claude_code` | `false` | Allow escalation to Claude Code |
+
+Everything Cognix stores lives in `~/.cognix/`: config, sessions, skills, RAG indexes and Forge datasets.
+
+## Performance on CPU-only machines
+
+On machines without a GPU (for example, Intel Macs), the slowest part of a turn is often not writing the answer but **reading the prompt**: about 15–20 tokens/s for an 8B model. Cognix is built around that:
+
+- The system prompt stays identical across turns, so Ollama reuses its KV cache and only reads what's new.
+- When you start typing, Cognix loads the model and pre-reads the prompt. In testing this cut the first-token wait for a short message from about 110 s to 1.4 s.
+- Every helper call uses the same `num_ctx`, so Ollama never reloads the model between calls.
+- The live status line shows which stage you're waiting on and an estimate based on your machine's measured speed.
+
+Tips: prefer the 3–8B team, use **Agent** mode rather than Swarm, and keep `max_parallel` at 1.
+
+## Project structure
+
+```
+src-tauri/src/
+  agent.rs         agent loop, system prompt, approvals, checkpoints, prompt-cache warm-up
+  orchestrator.rs  Swarm (planned DAG + verification) and Council (mixture-of-agents)
+  tools.rs         tool definitions, execution and permissions
+  ollama.rs        streaming Ollama client (chat, tools, thinking, structured output, embed, pull)
+  claude.rs        optional Claude Code escalation
+  skills.rs        Claude Code–compatible skills and agent templates
+  rag.rs           vector + BM25 index with RRF fusion
+  forge.rs         datasets, Modelfile baking, LoRA training, import/export
+  catalog.rs       curated model catalog and hardware-aware teams
+  lib.rs           app state, sessions, Tauri commands, headless CLI
+  bin/cognix-cli.rs
+src/               React + TypeScript UI (chat, models, skills, knowledge, forge, settings)
+```
+
+## Roadmap
+
+- [ ] MCP server support
+- [ ] Prebuilt, signed releases for macOS, Linux and Windows
+- [ ] Shared team configs and skill packs
+- [ ] Evaluation cognix to compare model teams on your own tasks
+
+Ideas and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Contributing
+
+Contributions are welcome: bug reports, model recommendations, new tools and UI improvements. Read the [contributing guide](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md) first. To report a vulnerability, follow [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE) © Daniel Valdez

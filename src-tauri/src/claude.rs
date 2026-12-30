@@ -1,0 +1,139 @@
+//! Escalation to Claude Code: the local agent can hand a hard task to the `claude` CLI (headless `-p`).
+//! This leaves the machine, so it is opt-in (config.claude_code) and shows up as a normal tool call.
+
+use crate::config::Config;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+/// GUI apps on macOS get a minimal PATH, so also look in the usual install locations.
+pub fn binary(cfg: &Config) -> Option<PathBuf> {
+    let p = PathBuf::from(&cfg.claude_path);
+    if p.is_absolute() {
+        return p.is_file().then_some(p);
+    }
+    let home = dirs::home_dir().unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
+    dirs.extend([
+        home.join(".claude/local"),
+        home.join(".local/bin"),
+        home.join(".npm-global/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]);
+    dirs.into_iter().map(|d| d.join(&cfg.claude_path)).find(|c| c.is_file())
+}
+
+pub async fn version(cfg: &Config) -> Option<String> {
+    let bin = binary(cfg)?;
+    let out = tokio::process::Command::new(bin).arg("--version").stdin(Stdio::null()).output().await.ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub struct Outcome {
+    pub ok: bool,
+    pub report: String,
+}
+
+/// Run one headless Claude Code session in `ws` and return its final answer plus a log of what it did.
+pub async fn run(cfg: &Config, ws: &Path, task: &str, allow_edits: bool) -> anyhow::Result<Outcome> {
+    let bin = binary(cfg).ok_or_else(|| anyhow::anyhow!("Claude Code CLI not found ('{}'). Install it or set its path in Settings.", cfg.claude_path))?;
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.arg("-p")
+        .arg(task)
+        .args(["--output-format", "stream-json", "--verbose"])
+        .args(["--permission-mode", if allow_edits { "acceptEdits" } else { "plan" }])
+        .args(["--append-system-prompt", "You were called by Cognix, a local agent, to help with a task it could not finish alone. Work autonomously and end with a concise report: what you found, files changed, and how to verify."])
+        .current_dir(ws)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Allow running from inside another Claude Code session (e.g. during development).
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .kill_on_drop(true);
+    if !cfg.claude_model.trim().is_empty() {
+        cmd.args(["--model", cfg.claude_model.trim()]);
+    }
+    if cfg.claude_budget_usd > 0.0 {
+        cmd.args(["--max-budget-usd", &cfg.claude_budget_usd.to_string()]);
+    }
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+
+    let read = async {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut actions: Vec<String> = vec![];
+        let mut text = String::new();
+        let mut result: Option<Value> = None;
+        while let Some(line) = lines.next_line().await? {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            match v["type"].as_str() {
+                Some("assistant") => {
+                    for c in v["message"]["content"].as_array().into_iter().flatten() {
+                        match c["type"].as_str() {
+                            Some("tool_use") => actions.push(describe(&c["name"], &c["input"])),
+                            Some("text") => text = c["text"].as_str().unwrap_or("").to_string(),
+                            _ => {}
+                        }
+                    }
+                }
+                Some("result") => result = Some(v),
+                _ => {}
+            }
+        }
+        anyhow::Ok((actions, text, result))
+    };
+    let secs = cfg.claude_timeout_secs.max(60);
+    let (actions, text, result) = tokio::time::timeout(Duration::from_secs(secs), read)
+        .await
+        .map_err(|_| anyhow::anyhow!("Claude Code timed out after {secs}s"))??;
+    let status = child.wait().await?;
+
+    let Some(r) = result else {
+        let mut err = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut err).await.ok();
+        anyhow::bail!("Claude Code exited ({status}) without a result. {}", err.trim());
+    };
+    let ok = !r["is_error"].as_bool().unwrap_or(false);
+    let answer = r["result"].as_str().filter(|s| !s.is_empty()).unwrap_or(&text);
+    let mut report = String::new();
+    if !actions.is_empty() {
+        report.push_str("Actions taken by Claude Code:\n");
+        for a in actions.iter().take(60) {
+            report.push_str(&format!("- {a}\n"));
+        }
+        report.push('\n');
+    }
+    report.push_str(answer);
+    let cost = r["total_cost_usd"].as_f64().map(|c| format!(" · ${c:.3}")).unwrap_or_default();
+    report.push_str(&format!("\n\n[claude code · {} turns · {:.0}s{cost}]", r["num_turns"].as_u64().unwrap_or(0), r["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0));
+    Ok(Outcome { ok, report })
+}
+
+fn describe(name: &Value, input: &Value) -> String {
+    let name = name.as_str().unwrap_or("?");
+    let arg = ["file_path", "path", "command", "pattern", "url", "description"]
+        .iter()
+        .find_map(|k| input[*k].as_str())
+        .unwrap_or("");
+    let arg: String = arg.chars().take(140).collect();
+    if arg.is_empty() { name.to_string() } else { format!("{name} {arg}") }
+}
+
+#[cfg(test)]
+mod tests {
+    // Calls the real CLI (uses the account's quota): cargo test claude_smoke -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn claude_smoke() {
+        let cfg = crate::config::Config::default();
+        let ws = std::env::var("COGNIX_TEST_WS").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+        let r = super::run(&cfg, &ws, "List the files in this directory and say in one sentence what the Python code does. Do not edit anything.", false).await.unwrap();
+        println!("{}", r.report);
+        assert!(r.ok);
+    }
+}

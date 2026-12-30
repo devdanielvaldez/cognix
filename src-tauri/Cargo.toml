@@ -1,0 +1,37 @@
+[package]
+name = "cognix"
+version = "0.1.0"
+description = "Local-first autonomous coding agent powered by Ollama"
+authors = ["Daniel Valdez"]
+license = "MIT"
+repository = "https://github.com/devdanielvaldez/cognix"
+readme = "../README.md"
+keywords = ["ollama", "llm", "agent", "tauri", "rag"]
+edition = "2021"
+rust-version = "1.95"
+default-run = "cognix"
+
+[lib]
+name = "cognix_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+anyhow = "1"
+ignore = "0.4"
+globset = "0.4"
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
+similar = "2"
+sysinfo = "0.32"
