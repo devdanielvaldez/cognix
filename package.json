@@ -1,7 +1,7 @@
 {
   "name": "cognix",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local-first autonomous coding agent for Ollama: multi-model teams, self-spawning agents, Claude Code-compatible skills, RAG and fine-tuning.",
   "license": "MIT",
   "author": "Daniel Valdez",

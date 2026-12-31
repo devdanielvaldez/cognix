@@ -5,6 +5,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- Claude Code plans heavy turns (Swarm, High effort or above, long or implementation-style requests) from a read-only look at the repository, and the local models build every step, review and write the final answer; "Let Claude Code plan" in Settings picks heavy turns, every turn or never
+- A Swarm step that fails twice on the local model is handed to Claude Code
+- Claude Code actions appear live in the chat while it works
+
+### Changed
+
+- If Claude Code declines or fails to plan, the local Architect plans instead and the turn continues
+- Local models only reason at High effort or above, and the default context window is 8192 tokens, so turns on CPU-only machines start sooner
+
+### Fixed
+
+- Universal macOS builds failed to bundle because `cognix-cli` was not merged for both architectures; it is now included as a universal binary
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
@@ -45,6 +62,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Optional, opt-in escalation to the Claude Code CLI
 - Headless `cognix-cli`
 
-[Unreleased]: https://github.com/devdanielvaldez/cognix/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/devdanielvaldez/cognix/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/devdanielvaldez/cognix/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/devdanielvaldez/cognix/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/devdanielvaldez/cognix/releases/tag/v0.1.0
