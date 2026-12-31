@@ -25,6 +25,9 @@ export type Config = {
   claude_model: string;
   claude_budget_usd: number;
   claude_timeout_secs: number;
+  git_autopilot: boolean;
+  background: boolean;
+  effort: Effort;
 };
 
 export type Mode = "agent" | "swarm" | "council";
@@ -59,6 +62,48 @@ export type Hit = { collection: string; source: string; line: number; text: stri
 export type Backends = { arch: string; os: string; python?: string; mlx: boolean; unsloth: boolean; cuda: boolean; recommended: string; note: string };
 export type Dataset = { name: string; examples: number; source: string; created: string };
 
+export type GitFile = { path: string; orig: string | null; x: string; y: string; staged: boolean; unstaged: boolean; untracked: boolean; conflict: boolean };
+export type GitStatus = { repo: boolean; root: string; branch: string; upstream: string | null; ahead: number; behind: number; files: GitFile[]; detached: boolean; busy: string | null };
+export type GitCommit = { hash: string; short: string; author: string; when: string; subject: string; refs: string[] };
+export type GitBranch = { name: string; current: boolean; upstream: string };
+export type RepoInfo = {
+  git_installed: boolean; repo: boolean; root: string; inside_parent: boolean; is_home: boolean; folder: string;
+  has_commits: boolean; remotes: { name: string; url: string }[]; user_name: string; user_email: string;
+  gh: boolean; gh_user: string; stacks: string[]; has_gitignore: boolean; sensitive: string[]; large: string[]; file_count: number;
+};
+export type SetupReq = {
+  init: boolean; branch: string; gitignore: boolean; stacks: string[]; extra_ignore: string[]; user_name: string; user_email: string;
+  initial_commit: boolean; message: string; remote: "none" | "url" | "github"; url: string;
+  gh_name: string; gh_private: boolean; gh_description: string; push: boolean;
+};
+export type FlowStep = {
+  kind: "branch" | "stage" | "check" | "commit" | "pull" | "push" | "pr";
+  pattern: string; protected: string[]; command: string; ai: boolean; rebase: boolean; base: string; draft: boolean; allow_protected: boolean;
+};
+export type Flow = {
+  id: string; name: string; description: string; enabled: boolean;
+  trigger: { kind: "manual" | "after_turn" | "interval" | "on_change"; minutes: number; idle_secs: number };
+  steps: FlowStep[];
+};
+
+export type WatchCfg = { enabled: boolean; interval_min: number; auto_pull: boolean; pull_mode: "ff" | "rebase"; document: boolean; doc_file: string };
+export type WatchProject = { root: string; name: string; cfg: WatchCfg; last_check: string | null; last_error: string | null; incoming: number; updates: number };
+export type WatchUpdate = {
+  id: string; at: string; branch: string; upstream: string; from: string; to: string;
+  commits: { short: string; author: string; when: string; subject: string }[]; stat: string; summary: string; pulled: boolean; note: string;
+};
+
+export type DocInfo = {
+  name: string; path: string; kind: string; label: string; mime: string; size: number; chars: number;
+  preview: string; image_b64: string | null; error: string | null;
+};
+
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+export type ClaudeUsage = {
+  logged_in: boolean; plan: string; email: string; auth_method: string;
+  limits: { label: string; used_pct: number; resets: string }[]; details: string; error: string | null;
+};
+
 export type HEvent =
   | { type: "turn_start"; session_id: string; turn_id: string; mode: string }
   | { type: "agent_start"; turn_id: string; agent_id: string; parent_id: string | null; name: string; role: string; model: string; task: string; primary: boolean }
@@ -78,6 +123,9 @@ export type HEvent =
   | { type: "turn_end"; session_id: string; turn_id: string; ok: boolean; error: string | null }
   | { type: "pull_progress"; model: string; status: string; completed: number; total: number }
   | { type: "rag_progress"; collection: string; done: number; total: number; current: string; finished: boolean }
+  | { type: "git_log"; run_id: string; flow: string; step: string; status: string; detail: string; at: string }
+  | { type: "git_watch"; root: string; project: string; kind: string; count: number; detail: string }
+  | { type: "config_changed"; config: Config }
   | { type: "forge_log"; job: string; line: string; finished: boolean; ok: boolean };
 
 export type PlanStep = {
@@ -86,8 +134,10 @@ export type PlanStep = {
 };
 
 export const api = {
-  send: (sessionId: string, text: string, mode: Mode, images: string[]) =>
-    invoke<void>("send_message", { sessionId, text, mode, images }),
+  send: (sessionId: string, text: string, mode: Mode, images: string[], attachments: string[] = []) =>
+    invoke<void>("send_message", { sessionId, text, mode, images, attachments }),
+  inspectFiles: (paths: string[]) => invoke<DocInfo[]>("inspect_files", { paths }),
+  uploadFile: (name: string, data: string) => invoke<DocInfo>("upload_file", { name, data }),
   warmUp: (sessionId: string) => invoke<void>("warm_up", { sessionId }),
   cancel: () => invoke<void>("cancel_turn"),
   approve: (id: string, decision: "allow" | "deny" | "always", tool: string) =>
@@ -106,6 +156,36 @@ export const api = {
   setWorkspace: (path: string) => invoke<Config>("set_workspace", { path }),
   status: () => invoke<Status>("ollama_status"),
   claudeStatus: () => invoke<string | null>("claude_status"),
+  claudeUsage: () => invoke<ClaudeUsage>("claude_usage"),
+  autostartGet: () => invoke<boolean>("autostart_get"),
+  autostartSet: (enabled: boolean) => invoke<boolean>("autostart_set", { enabled }),
+
+  gitStatus: () => invoke<GitStatus>("git_status"),
+  gitRepoInfo: () => invoke<RepoInfo>("git_repo_info"),
+  gitDiff: (path: string, staged: boolean, untracked: boolean) => invoke<string>("git_diff", { path, staged, untracked }),
+  gitLog: (limit?: number) => invoke<GitCommit[]>("git_log", { limit }),
+  gitShow: (hash: string) => invoke<string>("git_show", { hash }),
+  gitBranches: () => invoke<GitBranch[]>("git_branches"),
+  gitStage: (paths: string[]) => invoke<void>("git_stage", { paths }),
+  gitUnstage: (paths: string[]) => invoke<void>("git_unstage", { paths }),
+  gitCommit: (subject: string, body: string) => invoke<string>("git_commit", { subject, body }),
+  gitPush: () => invoke<string>("git_push"),
+  gitPull: (rebase: boolean) => invoke<string>("git_pull", { rebase }),
+  gitCheckout: (branch: string, create: boolean) => invoke<void>("git_checkout", { branch, create }),
+  gitCommitMessage: () => invoke<[string, string]>("git_commit_message"),
+  gitGitignore: (stacks: string[]) => invoke<string>("git_gitignore_preview", { stacks }),
+  gitSetup: (req: SetupReq) => invoke<void>("git_setup", { req }),
+  gitFlows: () => invoke<Flow[]>("git_flows"),
+  gitSaveFlows: (flows: Flow[]) => invoke<void>("git_save_flows", { flows }),
+  gitPresets: () => invoke<Flow[]>("git_flow_presets"),
+  gitDraftFlow: (description: string) => invoke<Flow>("git_draft_flow", { description }),
+  gitRunFlow: (id: string) => invoke<void>("git_run_flow", { id }),
+  watchGet: () => invoke<[WatchProject, WatchUpdate[]]>("watch_get"),
+  watchSet: (cfg: WatchCfg) => invoke<WatchProject>("watch_set", { cfg }),
+  watchProjects: () => invoke<WatchProject[]>("watch_projects"),
+  watchDisable: (root: string) => invoke<void>("watch_disable", { root }),
+  watchClear: () => invoke<void>("watch_clear"),
+  watchNow: (pull: boolean) => invoke<WatchUpdate | null>("watch_now", { pull }),
   caps: (model: string) => invoke<string[]>("model_capabilities", { model }),
   autoAssign: () => invoke<Config>("auto_assign_roles"),
   catalog: () => invoke<Catalog>("model_catalog"),
@@ -139,6 +219,21 @@ export const api = {
   importModel: (name: string, path: string, base: string, system: string) =>
     invoke<string>("forge_import_model", { name, path, base, system }),
 };
+
+/** A readable one-line title from a message: drops markdown syntax and extra whitespace. */
+export function cleanTitle(text: string, max = 60) {
+  const line = text.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+  const t = line.replace(/^#{1,6}\s+|^[-*>]\s+|[*_`~]/g, "").replace(/\[(.*?)\]\(.*?\)/g, "$1").replace(/\s+/g, " ").trim();
+  return t.length > max ? t.slice(0, max - 1).trimEnd() + "…" : t;
+}
+
+/** 42s · 5m 13s · 1h 04m */
+export function fmtSecs(secs: number) {
+  const s = Math.max(0, Math.round(secs));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+}
 
 export const fmtBytes = (n: number) => {
   if (!n) return "—";

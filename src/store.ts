@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { api, Config, HEvent, Mode, PlanStep, Status } from "./api";
+import { api, cleanTitle, Config, DocInfo, HEvent, Mode, PlanStep, Status } from "./api";
 
 export type Item =
   | { k: "text"; text: string }
@@ -30,6 +30,8 @@ export type RawChunk = { k: "think" | "text" | "info"; text: string };
 
 export type Turn = {
   id: string; user: string; images: string[]; mode: Mode; rootId?: string;
+  /** Attached documents (paths are re-read on retry). */
+  docs?: Pick<DocInfo, "name" | "path" | "kind" | "label" | "size" | "chars" | "mime" | "preview" | "image_b64" | "error">[];
   agents: Record<string, Agent>; order: string[];
   status: "run" | "ok" | "err"; error?: string | null;
   todos?: { content: string; status: string }[];
@@ -38,7 +40,9 @@ export type Turn = {
 };
 
 export type Approval = { id: string; agent_id: string; tool: string; args: any; reason: string };
-export type View = "chat" | "models" | "skills" | "knowledge" | "forge" | "settings";
+export type View = "chat" | "git" | "models" | "skills" | "knowledge" | "forge" | "settings";
+
+export type GitEntry = { run_id: string; flow: string; step: string; status: string; detail: string; at: string };
 
 type State = {
   view: View;
@@ -55,6 +59,12 @@ type State = {
   forge: Record<string, { lines: string[]; finished: boolean; ok: boolean }>;
   sessions: { id: string; title: string; updated: string }[];
   raw: RawChunk[];
+  gitLog: GitEntry[];
+  /** Bumped on every remote-watch event so views refresh. */
+  watchTick: number;
+  /** Chat side panels (persisted per viewer). */
+  panels: { sessions: boolean; inspector: boolean };
+  togglePanel: (p: "sessions" | "inspector") => void;
   /** Measured prompt-reading speed per model (tokens/s), used for time estimates. */
   promptRate: Record<string, number>;
   toast: { text: string; kind: "ok" | "err" } | null;
@@ -64,7 +74,7 @@ type State = {
   refreshStatus: () => Promise<void>;
   refreshSessions: () => Promise<void>;
   notify: (text: string, kind?: "ok" | "err") => void;
-  send: (text: string, images: string[], mode?: Mode) => Promise<void>;
+  send: (text: string, images: string[], mode?: Mode, docs?: DocInfo[]) => Promise<void>;
   retry: (index: number) => void;
   newSession: () => void;
   openSession: (id: string) => Promise<void>;
@@ -77,6 +87,11 @@ function patchAgent(turn: Turn, id: string, f: (a: Agent) => Agent): Turn {
   const a = turn.agents[id];
   if (!a) return turn;
   return { ...turn, agents: { ...turn.agents, [id]: f(a) } };
+}
+
+const PANELS_KEY = "cognix.panels";
+function loadPanels(): { sessions: boolean; inspector: boolean } {
+  try { return { sessions: true, inspector: true, ...JSON.parse(localStorage.getItem(PANELS_KEY) ?? "{}") }; } catch { return { sessions: true, inspector: true }; }
 }
 
 const RATE_KEY = "cognix.promptRate";
@@ -122,6 +137,14 @@ export const useStore = create<State>((set, get) => ({
   forge: {},
   sessions: [],
   raw: [],
+  gitLog: [],
+  watchTick: 0,
+  panels: loadPanels(),
+  togglePanel: (p) => {
+    const panels = { ...get().panels, [p]: !get().panels[p] };
+    try { localStorage.setItem(PANELS_KEY, JSON.stringify(panels)); } catch { /* storage unavailable */ }
+    set({ panels });
+  },
   promptRate: loadRates(),
   toast: null,
 
@@ -143,17 +166,18 @@ export const useStore = create<State>((set, get) => ({
     if (!t || running) return;
     // A failed turn never reached the model's history, so drop it when it's the latest one and send it again.
     if (index === turns.length - 1) set({ turns: turns.slice(0, -1) });
-    get().send(t.user, t.images, t.mode);
+    get().send(t.user, t.images, t.mode, t.docs as DocInfo[] | undefined);
   },
 
-  send: async (text, images, mode) => {
+  send: async (text, images, mode, docs = []) => {
     const m = mode ?? get().mode;
     const turn: Turn = {
       id: "pending", user: text, images, mode: m, agents: {}, order: [],
+      docs: docs.map(({ image_b64: _, preview: __, ...d }) => ({ ...d, image_b64: null, preview: "" })),
       status: "run", steps: {}, started: Date.now(),
     };
     const first = get().turns.length === 0;
-    const title = first ? text.slice(0, 60) : get().title;
+    const title = first ? cleanTitle(text) || "Untitled" : get().title;
     const sessionId = get().sessionId;
     set({ turns: [...get().turns, turn], running: true, title, raw: [] });
     if (first) {
@@ -163,7 +187,7 @@ export const useStore = create<State>((set, get) => ({
     }
     api.saveSession(sessionId, title, { turns: get().turns }).then(() => get().refreshSessions()).catch(() => {});
     try {
-      await api.send(get().sessionId, text, m, images);
+      await api.send(get().sessionId, text, m, images, docs.filter((d) => d.kind !== "image" && !d.error).map((d) => d.path));
     } catch (e) {
       get().handle({ type: "turn_end", session_id: get().sessionId, turn_id: "pending", ok: false, error: String(e) });
     }
@@ -198,6 +222,25 @@ export const useStore = create<State>((set, get) => ({
       set({ forge: { ...s.forge, [e.job]: { lines: [...j.lines, e.line].slice(-400), finished: e.finished, ok: e.ok } } });
       return;
     }
+    if (e.type === "git_log") {
+      set({ gitLog: [...s.gitLog, e].slice(-600) });
+      // Autopilot works in the background; surface the outcome wherever the user is.
+      if (e.step === "flow" && (e.status === "done" || e.status === "err") && s.view !== "git") {
+        s.notify(e.status === "done" ? `${e.flow}: done` : `${e.flow}: ${e.detail || "failed"}`, e.status === "done" ? "ok" : "err");
+      }
+      return;
+    }
+    if (e.type === "config_changed") {
+      set({ config: e.config });
+      return;
+    }
+    if (e.type === "git_watch") {
+      set({ watchTick: s.watchTick + 1 });
+      if (e.kind === "pulled") s.notify(`${e.project}: ${e.detail}`);
+      else if (e.kind === "incoming" || e.kind === "pending") s.notify(`${e.project}: ${e.detail}`, "ok");
+      else if (e.kind === "error") s.notify(`${e.project}: ${e.detail}`, "err");
+      return;
+    }
     if (e.type === "approval") {
       set({ approvals: [...s.approvals, e] });
       return;
@@ -214,7 +257,9 @@ export const useStore = create<State>((set, get) => ({
       case "agent_start": {
         const a: Agent = {
           id: e.agent_id, parentId: e.parent_id, name: e.name, role: e.role, model: e.model, task: e.task,
-          primary: e.primary, status: "run", items: [], started: Date.now(),
+          primary: e.primary, status: "run", started: Date.now(),
+          // Children can start before their parent (e.g. the Reader for large attachments): adopt them.
+          items: Object.values(t.agents).filter((x) => x.parentId === e.agent_id).map((x) => ({ k: "agent", id: x.id }) as Item),
         };
         t = { ...t, agents: { ...t.agents, [a.id]: a }, order: [...t.order, a.id] };
         if (!e.parent_id) t.rootId = a.id;

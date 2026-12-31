@@ -3,7 +3,7 @@ import {
   Brain, Check, ChevronDown, ChevronRight, FileCode2, FilePen, FolderTree, Globe, ListTodo, Loader2,
   Search, Wrench, Terminal, Users, BookOpen, Wand2, X, Database, Bookmark, ListTree, CornerDownRight, Cloud,
 } from "lucide-react";
-import { roleHue } from "../api";
+import { fmtSecs, roleHue } from "../api";
 import { Agent, Item, Turn } from "../store";
 import { Markdown } from "./Markdown";
 import { LiveStatus } from "./Live";
@@ -33,7 +33,7 @@ function argSummary(name: string, a: any): string {
   }
 }
 
-function Diff({ text }: { text: string }) {
+export function Diff({ text }: { text: string }) {
   return (
     <pre className="diff">
       {text.split("\n").map((l, i) => (
@@ -116,7 +116,7 @@ function PlanCard({ item, turn }: { item: Extract<Item, { k: "plan" }>; turn: Tu
               <div className="grow">
                 <div className="row" style={{ gap: 7 }}>
                   <b style={{ fontSize: 13 }}>{s.title}</b>
-                  <span className="chip" style={{ color: `hsl(${roleHue(s.role)} 35% 68%)` }}>{s.agent_name}</span>
+                  {s.agent_name.toLowerCase() !== s.title.replace(/\s+/g, "").toLowerCase() && <span className="chip" style={{ color: `hsl(${roleHue(s.role)} 35% 68%)` }}>{s.agent_name}</span>}
                   <span className="chip">{s.model_role}</span>
                 </div>
                 <div className="muted" style={{ fontSize: 12, marginTop: 3 }}>{s.role}{s.depends_on.length ? ` · after ${s.depends_on.join(", ")}` : ""}</div>
@@ -179,7 +179,7 @@ export function SubAgent({ agent, turn }: { agent: Agent; turn: Turn }) {
           </div>
           <div className="sub-role">{agent.role}</div>
         </div>
-        <span className="dim mono">{agent.stats ? `${agent.stats.tps.toFixed(0)} t/s · ` : ""}{secs.toFixed(0)}s</span>
+        <span className="dim mono">{agent.stats ? `${agent.stats.tps.toFixed(0)} t/s · ` : ""}{fmtSecs(secs)}</span>
         {open ? <ChevronDown size={15} className="dim" /> : <ChevronRight size={15} className="dim" />}
       </div>
       {open && (

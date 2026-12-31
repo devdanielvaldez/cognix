@@ -7,6 +7,7 @@
 **A local-first autonomous coding agent for [Ollama](https://ollama.com).**
 Teams of local models, self-spawning agents, Claude Code–compatible skills, RAG and fine-tuning in one desktop app.
 
+[![Release](https://img.shields.io/github/v/release/devdanielvaldez/cognix?color=f0a53a)](https://github.com/devdanielvaldez/cognix/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f0a53a.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)
 ![Tauri](https://img.shields.io/badge/tauri-2-24c8db.svg)
@@ -34,6 +35,7 @@ Your code doesn't leave your computer. The only exception is an optional escalat
 - [Skills and agent templates](#skills-and-agent-templates)
 - [Knowledge (RAG)](#knowledge-rag)
 - [Forge: training on your data](#forge-training-on-your-data)
+- [Git and Autopilot](#git-and-autopilot)
 - [Claude Code escalation (optional)](#claude-code-escalation-optional)
 - [Configuration](#configuration)
 - [Performance on CPU-only machines](#performance-on-cpu-only-machines)
@@ -54,11 +56,16 @@ Your code doesn't leave your computer. The only exception is an optional escalat
 | **Claude Code skills** | Loads `SKILL.md` skills and agent templates from `~/.claude` (including plugins) and your project, and injects only the relevant ones. Agents can also **write new skills** for themselves. |
 | **RAG** | Local collections with hybrid search (vectors + BM25, fused with RRF), line-aware chunking and incremental re-indexing. Agents query them as a tool, or you can attach them to every message. |
 | **Forge** | Generate datasets from your documents, save good answers with **Teach**, bake instant specialists with a Modelfile, or run real LoRA fine-tuning (MLX / Unsloth) and import the result into Ollama. |
+| **Git autopilot** | A full Git view (changes, diffs, staging, AI-written commit messages, history, branches, pull/push) plus **flows**: pipelines like *branch → stage → check → commit → push → pull request* that run manually, after each agent turn, on an interval or when changes go idle. Describe a flow in plain words and a local model builds it. Detects projects without a repository and sets them up: stack-aware `.gitignore`, secret and large-file checks, identity, first commit, and a new GitHub repo. |
+| **Effort levels** | *Low / Medium / High / XHigh / Max* in the composer. Effort controls whether models reason (Low turns reasoning off, which is the biggest speed-up on CPU), the gpt-oss reasoning level, steps per agent, Swarm review rounds and how thorough the instructions are. It is also passed to Claude Code as `--effort`. |
+| **Attach any file** | Drop, paste or pick any file. Cognix identifies it by its content (PDF, Word, Excel, PowerPoint, OpenDocument, EPUB, RTF, CSV, JSON, HTML, Markdown, 50+ code languages, images, archives, audio and video) and extracts the text for the model. Images go to the vision model. Documents that fit are passed in full. Larger ones are **read completely**: a *Reader* agent splits them at page, sheet, slide and section boundaries, takes detailed notes on every part, and merges the notes until they fit, so nothing is skipped. Agents can still fetch the exact text of any part with `read_document`. |
 | **Live telemetry** | Watch the raw Ollama stream, the current stage (loading, reading the prompt, thinking, writing) with time estimates, tokens/s and a live graph of every agent. |
 | **Prompt-cache aware** | Keeps the system prompt byte-identical across turns and pre-reads it while you type, so the next answer starts from Ollama's KV cache instead of re-reading thousands of tokens. |
 | **Safety** | *Ask / Auto / Plan only* permission modes, detection of destructive commands, write protection outside the workspace, per-turn checkpoints with **undo**, and a stop button that aborts immediately. |
 | **Project memory** | Reads `COGNIX.md`, `CLAUDE.md` and `AGENTS.md`, plus a global `~/.cognix/COGNIX.md`. The `remember` tool stores durable facts. |
 | **Works with any model** | Uses native function calling when the model supports it, and a text `<tool_call>` protocol when it doesn't. Context is compacted automatically. |
+| **Runs in the background** | Lives in the menu bar / system tray. Closing the window keeps Autopilot, Sync and running tasks going, and you get system notifications when a task finishes, an approval is needed or remote changes arrive. It can optionally start at login. |
+| **Keyboard first** | `⌘K` command palette for every view, mode, action and session, plus `⌘N` for a new session and `⌘B` / `⌘⇧B` to hide either side panel. |
 | **Headless CLI** | `cognix-cli` runs the same engine from your terminal or CI. |
 
 ## How it works
@@ -80,14 +87,26 @@ Each turn streams events (tokens, reasoning, tool calls, diffs, plans, timings) 
 
 ## Getting started
 
-### Prerequisites
+### Download (macOS)
+
+Grab the latest `.dmg` from [Releases](https://github.com/devdanielvaldez/cognix/releases/latest). It's a universal build for Apple Silicon and Intel Macs. Open it, drag **Cognix** to Applications, and make sure [Ollama](https://ollama.com/download) is running.
+
+Builds are not notarized by Apple yet. The first time, right-click the app and choose **Open**, or run:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Cognix.app
+```
+
+### Build from source
+
+#### Prerequisites
 
 - [Ollama](https://ollama.com/download), running (`ollama serve` or the desktop app)
 - [Rust](https://rustup.rs) 1.95 or newer
 - [Node.js](https://nodejs.org) 22+ and [pnpm](https://pnpm.io/installation)
 - The [Tauri system dependencies](https://tauri.app/start/prerequisites/) for your OS (Xcode Command Line Tools on macOS, WebKitGTK on Linux, WebView2 on Windows)
 
-### Build and run
+#### Build and run
 
 ```bash
 git clone https://github.com/devdanielvaldez/cognix.git
@@ -187,12 +206,45 @@ Index folders or files into named collections from the **Knowledge** view. Cogni
 3. **LoRA fine-tuning.** Uses MLX on Apple Silicon (`pip install mlx-lm`) or Unsloth on NVIDIA GPUs. Cognix trains the adapters, fuses them and creates the Ollama model with the correct chat template.
 4. **No GPU?** Export a ready-to-run bundle for Colab or a GPU box, then import the resulting GGUF.
 
+## Git and Autopilot
+
+The **Git** view shows the current project's repository: staged and unstaged changes with diffs, commit history, branches, and pull/push. **Generate** writes a Conventional Commits message for the changes with your local model.
+
+**Repository detection.** When you open a folder, the chat bar shows its branch and pending changes. If the folder isn't a repository, Cognix offers to set one up. Setup can:
+
+- detect the stack (Node, Rust, Python, Go, Java, .NET, Swift, Flutter) and write a matching `.gitignore`
+- find likely secrets (`.env`, keys, credentials) and files over 50 MB before the first commit
+- configure your git identity if none is set
+- make the first commit
+- connect an existing remote, or create a public or private GitHub repository with the GitHub CLI and push
+
+It also flags folders nested inside another repository and refuses to set up a repository in your home folder.
+
+**Flows** are ordered steps:
+
+| Step | What it does |
+|---|---|
+| `branch` | On a protected branch (`main`, `master`), switch to a new branch named from a pattern such as `cognix/{date}-{slug}` |
+| `stage` | Stage every change |
+| `check` | Run a command such as `npm test`; a failure stops the flow |
+| `commit` | Commit with an AI-written or template message; never commits directly to a protected branch |
+| `pull` | Rebase on, or fast-forward to, the remote |
+| `push` | Push the branch; never forced, and protected branches are refused unless allowed |
+| `pr` | Open a (draft) pull request with an AI-written description via the GitHub CLI |
+
+Each flow has a trigger: **manual**, **after each agent turn**, **every N minutes**, or **when changes stop moving** for N minutes. Three presets are included: *Checkpoint commits*, *Ship as pull request* and *Auto-save idle changes*. You can also describe a flow in plain words and a local model builds it for you.
+
+**Sync (remote watch).** Turn it on per project to keep each one up to date with its remote. It keeps running for projects you don't have open. On the interval you choose (10 minutes by default), Cognix fetches the upstream branch. When teammates have pushed, it documents the update before touching your code: an AI summary (what changed, notable files, and heads-ups such as new dependencies, migrations or config changes), the list of commits and the diffstat. The summary is saved to the in-app update log and to `.cognix/UPDATES.md` in the project, which is excluded from git locally so your tree stays clean. Then it pulls, fast-forward only by default or rebasing your commits with autostash, but only when it's safe. It won't pull over uncommitted changes in fast-forward mode, while an agent is working in that project, or during a merge or rebase. A pull that fails mid-rebase is aborted so the repository is never left half-synced.
+
+**Autopilot** runs the enabled flows on their own in the open project. It waits while an agent is working, so it never commits half-finished changes. It also pauses during a merge or rebase and runs one flow at a time. Every run appears under **Activity**.
+
 ## Claude Code escalation (optional)
 
 When enabled in **Settings**, agents get a `claude_code` tool to hand a task they are stuck on to the [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI. For example, after two failed attempts at the same bug.
 
 - It is **off by default**. The task and any files Claude Code reads are sent to Anthropic and billed to your plan or API key.
 - Every call appears in the chat and follows the current permission mode. In *Plan only* mode it runs read-only.
+- Your Claude plan usage (current session and week, with reset times) shows in the inspector and in Settings. It is read from Claude Code's local `/usage` report, which makes no model call and costs nothing.
 - You can set the model, a per-call budget and a timeout. Edits made by Claude Code are not covered by Cognix's undo.
 
 ## Configuration
@@ -215,6 +267,9 @@ Settings live in `~/.cognix/config.json` and can be edited from the **Settings**
 | `council_models` | `[]` | Models in the council (empty = main, coder, reasoner) |
 | `rag_auto` | `[]` | Collections attached to every message |
 | `claude_code` | `false` | Allow escalation to Claude Code |
+| `git_autopilot` | `false` | Run enabled git flows automatically |
+| `effort` | `medium` | `low`, `medium`, `high`, `xhigh` or `max` |
+| `background` | `true` | Keep running in the menu bar when the window is closed |
 
 Everything Cognix stores lives in `~/.cognix/`: config, sessions, skills, RAG indexes and Forge datasets.
 
@@ -236,8 +291,14 @@ src-tauri/src/
   agent.rs         agent loop, system prompt, approvals, checkpoints, prompt-cache warm-up
   orchestrator.rs  Swarm (planned DAG + verification) and Council (mixture-of-agents)
   tools.rs         tool definitions, execution and permissions
+  tray.rs          menu bar icon, background mode and system notifications
+  docs.rs          file identification, text extraction and structural chunking for attachments
+  digest.rs        complete reading of large attachments: per-chunk notes and lossless merging
   ollama.rs        streaming Ollama client (chat, tools, thinking, structured output, embed, pull)
   claude.rs        optional Claude Code escalation
+  git.rs           git status, diffs, history, branches, sync and guided repository setup
+  gitflow.rs       git flows, AI commit/PR messages and the autopilot scheduler
+  watch.rs         per-project remote watch: fetch, document incoming changes, safe pull
   skills.rs        Claude Code–compatible skills and agent templates
   rag.rs           vector + BM25 index with RRF fusion
   forge.rs         datasets, Modelfile baking, LoRA training, import/export
@@ -250,7 +311,8 @@ src/               React + TypeScript UI (chat, models, skills, knowledge, forge
 ## Roadmap
 
 - [ ] MCP server support
-- [ ] Prebuilt, signed releases for macOS, Linux and Windows
+- [x] Prebuilt macOS releases (universal)
+- [ ] Notarized macOS builds, and Linux and Windows releases
 - [ ] Shared team configs and skill packs
 - [ ] Evaluation cognix to compare model teams on your own tasks
 

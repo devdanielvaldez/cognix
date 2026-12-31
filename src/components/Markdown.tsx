@@ -23,7 +23,7 @@ export const Markdown = memo(function Markdown({ text, live }: { text: string; l
     <div className={`md${live ? " caret" : ""}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkBreaks]}
-        rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
+        rehypePlugins={[[rehypeHighlight, { detect: false, ignoreMissing: true }]]}
         components={{ a: ({ node, ...p }) => <a {...p} target="_blank" rel="noreferrer" /> }}
       >
         {clean}

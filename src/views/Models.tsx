@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Brain, Check, Cpu, Download, Eye, HardDrive, Loader2, RefreshCw, AlertTriangle, Zap, Trash2, Wand2, Wrench } from "lucide-react";
 import { api, Catalog, Combo, fmtBytes, Roles } from "../api";
 import { useStore } from "../store";
+import { useShallow } from "zustand/react/shallow";
 
 const ROLES: { key: keyof Roles; label: string; desc: string }[] = [
   { key: "main", label: "Main", desc: "Default tool-using agent" },
@@ -15,7 +16,7 @@ const ROLES: { key: keyof Roles; label: string; desc: string }[] = [
 ];
 
 export function Models() {
-  const { status, refreshStatus, config, setConfig, pulls, notify } = useStore();
+  const { status, refreshStatus, config, setConfig, pulls, notify } = useStore(useShallow((s) => ({ status: s.status, refreshStatus: s.refreshStatus, config: s.config, setConfig: s.setConfig, pulls: s.pulls, notify: s.notify })));
   const [cat, setCat] = useState<Catalog | null>(null);
   const [custom, setCustom] = useState("");
   const [busyCombo, setBusyCombo] = useState<string | null>(null);

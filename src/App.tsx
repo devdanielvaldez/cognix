@@ -1,8 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { AlertTriangle, Anvil, BookOpen, Boxes, CheckCircle2, Database, MessageSquare, Plus, Settings as Cog, Trash2, XCircle } from "lucide-react";
-import { api, HEvent } from "./api";
+import { AlertTriangle, Anvil, BookOpen, Boxes, CheckCircle2, Database, GitBranch, MessageSquare, Search, Plus, Settings as Cog, Trash2, XCircle } from "lucide-react";
+import { api, cleanTitle, HEvent } from "./api";
+import { CommandPalette } from "./components/CommandPalette";
 import { useStore, View } from "./store";
+import { useShallow } from "zustand/react/shallow";
 import { Chat } from "./components/Chat";
 import { Inspector } from "./components/Inspector";
 import { Models } from "./views/Models";
@@ -10,9 +12,11 @@ import { Skills } from "./views/Skills";
 import { Knowledge } from "./views/Knowledge";
 import { Forge } from "./views/Forge";
 import { Settings } from "./views/Settings";
+import { Git } from "./views/Git";
 
 const NAV: { id: View; icon: any; label: string }[] = [
   { id: "chat", icon: MessageSquare, label: "Chat" },
+  { id: "git", icon: GitBranch, label: "Git" },
   { id: "models", icon: Boxes, label: "Models" },
   { id: "skills", icon: BookOpen, label: "Skills & agents" },
   { id: "knowledge", icon: Database, label: "Knowledge (RAG)" },
@@ -50,28 +54,53 @@ function Approvals() {
   );
 }
 
+/** Today / Yesterday / This week / Older, from an ISO date. */
+function dayBucket(iso: string) {
+  const d = new Date(iso), now = new Date();
+  const start = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((start(now) - start(d)) / 86_400_000);
+  return days <= 0 ? "Today" : days === 1 ? "Yesterday" : days < 7 ? "This week" : "Older";
+}
+
 function Sessions() {
-  const { sessions, sessionId, openSession, newSession, refreshSessions, running } = useStore();
+  const { sessions, sessionId, openSession, newSession, refreshSessions, running } = useStore(useShallow((s) => ({ sessions: s.sessions, sessionId: s.sessionId, openSession: s.openSession, newSession: s.newSession, refreshSessions: s.refreshSessions, running: s.running })));
+  const [q, setQ] = useState("");
+  const list = sessions.filter((s) => cleanTitle(s.title).toLowerCase().includes(q.toLowerCase()));
+  const groups: [string, typeof list][] = [];
+  for (const s of list) {
+    const b = dayBucket(s.updated);
+    const g = groups.find(([k]) => k === b);
+    if (g) g[1].push(s); else groups.push([b, [s]]);
+  }
   return (
     <aside className="sidebar">
-      <button className="btn primary wide" onClick={newSession} disabled={running}><Plus size={14} /> New session</button>
-      <div className="side-title">Recent</div>
+      <div className="side-head">
+        <button className="new-session" onClick={newSession} disabled={running}><Plus size={14} /> New session <kbd>⌘N</kbd></button>
+      </div>
+      {sessions.length > 4 && (
+        <label className="side-search"><Search size={13} /><input placeholder="Search sessions" value={q} onChange={(e) => setQ(e.target.value)} /></label>
+      )}
       <div className="session-list">
-        {sessions.map((s) => (
-          <div key={s.id} className={`session${s.id === sessionId ? " on" : ""}`} onClick={() => openSession(s.id)}>
-            <MessageSquare size={13} style={{ flex: "none" }} />
-            <span>{s.title || "Untitled"}</span>
-            <Trash2 size={12} className="x" onClick={async (e) => { e.stopPropagation(); await api.deleteSession(s.id); refreshSessions(); if (s.id === sessionId) newSession(); }} />
+        {groups.map(([label, items]) => (
+          <div key={label}>
+            <div className="side-title">{label}</div>
+            {items.map((s) => (
+              <div key={s.id} className={`session${s.id === sessionId ? " on" : ""}`} onClick={() => openSession(s.id)} title={cleanTitle(s.title, 200)}>
+                <span>{cleanTitle(s.title) || "Untitled"}</span>
+                <Trash2 size={12} className="x" onClick={async (e) => { e.stopPropagation(); await api.deleteSession(s.id); refreshSessions(); if (s.id === sessionId) newSession(); }} />
+              </div>
+            ))}
           </div>
         ))}
-        {!sessions.length && <div className="dim" style={{ fontSize: 12, padding: 8 }}>Your conversations are saved here.</div>}
+        {!sessions.length && <div className="side-empty"><MessageSquare size={16} /><span>Your conversations are saved here.</span></div>}
+        {sessions.length > 0 && !list.length && <div className="side-empty"><span>No sessions match "{q}".</span></div>}
       </div>
     </aside>
   );
 }
 
 export default function App() {
-  const { view, setView, running, status, toast, setConfig, refreshStatus, refreshSessions, handle } = useStore();
+  const { view, setView, running, status, toast, setConfig, refreshStatus, refreshSessions, handle, panels } = useStore(useShallow((s) => ({ view: s.view, setView: s.setView, running: s.running, status: s.status, toast: s.toast, setConfig: s.setConfig, refreshStatus: s.refreshStatus, refreshSessions: s.refreshSessions, handle: s.handle, panels: s.panels })));
 
   useEffect(() => {
     // First run: assign model roles automatically once models are installed.
@@ -81,9 +110,31 @@ export default function App() {
     });
     refreshStatus();
     refreshSessions();
-    const un = listen<HEvent>("cognix", (e) => handle(e.payload));
+    // ⌘B / Ctrl+B toggles the sessions list, ⌘⇧B / Ctrl+Shift+B the inspector.
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        useStore.getState().togglePanel(e.shiftKey ? "inspector" : "sessions");
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        useStore.getState().newSession();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    // Tokens can arrive hundreds per second: apply them once per frame instead of once per event.
+    let queue: HEvent[] = [];
+    let pending = false;
+    const flush = () => { pending = false; const q = queue; queue = []; for (const ev of q) handle(ev); };
+    const un = listen<HEvent>("cognix", (e) => {
+      queue.push(e.payload);
+      if (pending) return;
+      pending = true;
+      // Animation frames pause while the window is hidden (menu bar mode); keep processing with a timer then.
+      if (document.hidden) setTimeout(flush, 100); else requestAnimationFrame(flush);
+    });
     const t = setInterval(refreshStatus, 15000);
-    return () => { un.then((f) => f()); clearInterval(t); };
+    return () => { un.then((f) => f()); clearInterval(t); window.removeEventListener("keydown", onKey); };
   }, []);
 
   return (
@@ -104,14 +155,15 @@ export default function App() {
           <div className={`status-dot${status?.online ? " on" : ""}`} title={status?.online ? `Ollama ${status.version}` : "Ollama offline"} style={{ marginTop: 10 }} />
         </nav>
         {view === "chat" ? (
-          <div className="chat-shell">
-            <Sessions />
+          <div className={`chat-shell${panels.sessions ? "" : " no-left"}${panels.inspector ? "" : " no-right"}`}>
+            {panels.sessions && <Sessions />}
             <Chat />
-            <Inspector />
+            {panels.inspector && <Inspector />}
           </div>
-        ) : view === "models" ? <Models /> : view === "skills" ? <Skills /> : view === "knowledge" ? <Knowledge /> : view === "forge" ? <Forge /> : <Settings />}
+        ) : view === "git" ? <Git /> : view === "models" ? <Models /> : view === "skills" ? <Skills /> : view === "knowledge" ? <Knowledge /> : view === "forge" ? <Forge /> : <Settings />}
       </div>
       <Approvals />
+      <CommandPalette />
       {toast && (
         <div className={`toast ${toast.kind}`}>
           {toast.kind === "ok" ? <CheckCircle2 size={14} color="var(--ok)" /> : <XCircle size={14} color="var(--err)" />}

@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Anvil, Check, Cpu, FileUp, Flame, Loader2, Package, FileText, X } from "lucide-react";
 import { api, Backends, Collection, Dataset } from "../api";
 import { useStore } from "../store";
+import { useShallow } from "zustand/react/shallow";
 
 const HF: Record<string, { label: string; id: string; base: string }[]> = {
   mlx: [
@@ -33,7 +34,7 @@ function Log({ job }: { job: string }) {
 }
 
 export function Forge() {
-  const { status, config, notify } = useStore();
+  const { status, config, notify } = useStore(useShallow((s) => ({ status: s.status, config: s.config, notify: s.notify })));
   const [tab, setTab] = useState<"data" | "bake" | "train" | "import">("data");
   const [be, setBe] = useState<Backends | null>(null);
   const [ds, setDs] = useState<Dataset[]>([]);

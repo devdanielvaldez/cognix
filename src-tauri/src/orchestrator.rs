@@ -232,8 +232,8 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
 
     // 3. Verify & repair
     let mut review_notes = String::new();
-    if ctx.config.verify && ctx.config.permission_mode != "plan" {
-        for round in 0..2 {
+    if ctx.config.permission_mode != "plan" {
+        for round in 0..ctx.config.verify_rounds() {
             phase(ctx, "verify", &format!("Reviewer checking the work (round {})", round + 1));
             let reviewer = AgentSpec {
                 id: format!("{}-review{}", root.id, round),

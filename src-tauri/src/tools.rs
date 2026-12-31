@@ -9,10 +9,10 @@ use std::time::Duration;
 
 pub const ALL: &[&str] = &[
     "read_file", "write_file", "edit_file", "list_dir", "glob", "grep", "bash", "web_fetch", "todo_write",
-    "spawn_agent", "use_skill", "search_skills", "create_skill", "rag_search", "remember", "claude_code",
+    "spawn_agent", "use_skill", "search_skills", "create_skill", "rag_search", "read_document", "remember", "claude_code",
 ];
 pub const MUTATING: &[&str] = &["write_file", "edit_file", "bash", "create_skill", "remember"];
-pub const READ_ONLY: &[&str] = &["read_file", "list_dir", "glob", "grep", "web_fetch", "rag_search", "use_skill", "search_skills"];
+pub const READ_ONLY: &[&str] = &["read_file", "read_document", "list_dir", "glob", "grep", "web_fetch", "rag_search", "use_skill", "search_skills"];
 
 pub struct ToolOut {
     pub ok: bool,
@@ -115,6 +115,11 @@ fn spec_for(name: &str) -> Option<Value> {
             json!({ "task": prop("string", "Complete, self-contained task description"),
                     "allow_edits": prop("boolean", "Let it edit files (default true). false = analysis/plan only") }),
             &["task"]),
+        "read_document" => spec("read_document",
+            "Read the text of any document: PDF, Word, Excel/ODS (as CSV per sheet), PowerPoint, OpenDocument, EPUB, RTF, HTML, CSV, code or text. Use it for attachments that were truncated and for non-plain-text files; use read_file for source code you will edit.",
+            json!({ "path": prop("string", "File path"), "chunk": prop("integer", "Read this part (0-based) of a document that was split into parts"),
+                    "offset": prop("integer", "Character offset to start from (default 0)"),
+                    "limit": prop("integer", "Characters to return (default 20000)") }), &["path"]),
         "remember" => spec("remember", "Persist a durable fact about this project or the user's preferences into COGNIX.md.",
             json!({ "fact": prop("string", "One concise fact") }), &["fact"]),
         _ => return None,
@@ -422,6 +427,7 @@ async fn run(ctx: &Arc<Ctx>, agent: &AgentSpec, name: &str, a: &Value) -> anyhow
         "create_skill" => {
             let dir = if s(a, "scope") == "project" { ctx.workspace.join(".cognix/skills") } else { skills::cognix_skills_dir() };
             let p = skills::create_skill(&dir, s(a, "name"), s(a, "description"), s(a, "instructions"))?;
+            skills::invalidate();
             ToolOut::ok(format!("Skill saved to {}. It is available from the next message on.", p.display()))
         }
         "rag_search" => {
@@ -435,6 +441,18 @@ async fn run(ctx: &Arc<Ctx>, agent: &AgentSpec, name: &str, a: &Value) -> anyhow
             }
             let hits = ctx.rag.search_many(&ctx.ollama, &names, s(a, "query"), k).await?;
             ToolOut::ok(if hits.is_empty() { "No relevant passages".into() } else { crate::rag::format_hits(&hits) })
+        }
+        "read_document" => {
+            let p = resolve(ctx, s(a, "path"));
+            let (offset, limit) = (a["offset"].as_u64().unwrap_or(0) as usize, a["limit"].as_u64().unwrap_or(20_000).min(60_000) as usize);
+            let chunk = a["chunk"].as_u64().map(|c| c as usize);
+            let size = crate::digest::chunk_chars(ctx.config.num_ctx);
+            let text = tokio::task::spawn_blocking(move || match chunk {
+                Some(c) => crate::docs::read_chunk(&p, c, size),
+                None => crate::docs::read_window(&p, offset, limit),
+            })
+            .await??;
+            ToolOut::ok(text)
         }
         "remember" => {
             let p = ctx.workspace.join("COGNIX.md");

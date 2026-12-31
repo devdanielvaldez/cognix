@@ -50,6 +50,12 @@ pub enum Event {
     TurnEnd { session_id: String, turn_id: String, ok: bool, error: Option<String> },
     PullProgress { model: String, status: String, completed: u64, total: u64 },
     RagProgress { collection: String, done: usize, total: usize, current: String, finished: bool },
+    /// One step of a git flow run (start / running / ok / skip / err / done).
+    GitLog { run_id: String, flow: String, step: String, status: String, detail: String, at: String },
+    /// Remote watch activity for a project (uptodate / incoming / pulled / pending / error).
+    GitWatch { root: String, project: String, kind: String, count: u32, detail: String },
+    /// The config was changed outside the UI (e.g. from the tray menu).
+    ConfigChanged { config: Value },
     ForgeLog { job: String, line: String, finished: bool, ok: bool },
 }
 

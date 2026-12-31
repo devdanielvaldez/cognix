@@ -32,6 +32,82 @@ pub async fn version(cfg: &Config) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct Limit {
+    pub label: String,
+    pub used_pct: u32,
+    pub resets: String,
+}
+
+#[derive(serde::Serialize, Clone, Debug, Default)]
+pub struct Usage {
+    pub logged_in: bool,
+    pub plan: String,
+    pub email: String,
+    pub auth_method: String,
+    pub limits: Vec<Limit>,
+    /// The rest of Claude Code's /usage report (what's driving usage, tips).
+    pub details: String,
+    pub error: Option<String>,
+}
+
+async fn run_cli(cfg: &Config, args: &[&str]) -> anyhow::Result<String> {
+    let bin = binary(cfg).ok_or_else(|| anyhow::anyhow!("Claude Code CLI not found"))?;
+    let out = tokio::process::Command::new(bin)
+        .args(args)
+        .current_dir(crate::config::home())
+        .stdin(Stdio::null())
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .kill_on_drop(true)
+        .output();
+    let o = tokio::time::timeout(Duration::from_secs(60), out).await.map_err(|_| anyhow::anyhow!("Claude Code did not respond"))??;
+    if !o.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).to_string())
+}
+
+/// Plan limits from Claude Code's own `/usage` report. It runs locally in the CLI: no model call, no cost.
+pub async fn usage(cfg: &Config) -> Usage {
+    let mut u = Usage::default();
+    match run_cli(cfg, &["auth", "status", "--json"]).await.map(|t| serde_json::from_str::<Value>(&t)) {
+        Ok(Ok(v)) => {
+            u.logged_in = v["loggedIn"].as_bool().unwrap_or(false);
+            u.plan = v["subscriptionType"].as_str().unwrap_or("").to_string();
+            u.email = v["email"].as_str().unwrap_or("").to_string();
+            u.auth_method = v["authMethod"].as_str().unwrap_or("").to_string();
+        }
+        Ok(Err(e)) => u.error = Some(e.to_string()),
+        Err(e) => {
+            u.error = Some(e.to_string());
+            return u;
+        }
+    }
+    if !u.logged_in {
+        return u;
+    }
+    let report = match run_cli(cfg, &["-p", "/usage", "--output-format", "json"]).await.map(|t| serde_json::from_str::<Value>(&t)) {
+        Ok(Ok(v)) => v["result"].as_str().unwrap_or("").to_string(),
+        Ok(Err(e)) => return Usage { error: Some(e.to_string()), ..u },
+        Err(e) => return Usage { error: Some(e.to_string()), ..u },
+    };
+    let re = regex::Regex::new(r"^(.+?):\s*(\d+)%\s*used(?:\s*·\s*resets\s*(.+))?$").unwrap();
+    let mut rest = vec![];
+    for line in report.lines() {
+        match re.captures(line.trim()) {
+            Some(c) => u.limits.push(Limit {
+                label: c[1].trim().to_string(),
+                used_pct: c[2].parse().unwrap_or(0),
+                resets: c.get(3).map(|m| m.as_str().trim().to_string()).unwrap_or_default(),
+            }),
+            None => rest.push(line),
+        }
+    }
+    u.details = rest.join("\n").trim().to_string();
+    u
+}
+
 pub struct Outcome {
     pub ok: bool,
     pub report: String,
@@ -56,6 +132,9 @@ pub async fn run(cfg: &Config, ws: &Path, task: &str, allow_edits: bool) -> anyh
         .kill_on_drop(true);
     if !cfg.claude_model.trim().is_empty() {
         cmd.args(["--model", cfg.claude_model.trim()]);
+    }
+    if ["low", "medium", "high", "xhigh", "max"].contains(&cfg.effort.as_str()) {
+        cmd.args(["--effort", cfg.effort.as_str()]);
     }
     if cfg.claude_budget_usd > 0.0 {
         cmd.args(["--max-budget-usd", &cfg.claude_budget_usd.to_string()]);
@@ -127,6 +206,15 @@ fn describe(name: &Value, input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     // Calls the real CLI (uses the account's quota): cargo test claude_smoke -- --ignored
+    // Reads plan limits through the local /usage command (no model call): cargo test claude_usage -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn claude_usage_reads_limits() {
+        let u = super::usage(&crate::config::Config::default()).await;
+        println!("{u:#?}");
+        assert!(u.error.is_none() && u.logged_in && !u.limits.is_empty());
+    }
+
     #[tokio::test]
     #[ignore]
     async fn claude_smoke() {

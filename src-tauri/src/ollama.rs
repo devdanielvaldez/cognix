@@ -61,7 +61,8 @@ pub struct ChatRequest<'a> {
     pub messages: &'a [Message],
     pub tools: Option<&'a [Value]>,
     pub format: Option<Value>,
-    pub think: bool,
+    /// Sent as-is when set: true/false, or a level ("low"/"medium"/"high") for gpt-oss.
+    pub think: Option<Value>,
     pub options: Value,
     pub keep_alive: &'a str,
 }
@@ -72,6 +73,8 @@ pub struct ChatResult {
     pub prompt_tokens: u64,
     pub output_tokens: u64,
     pub eval_ns: u64,
+    /// "stop" when the model finished, "length" when it hit num_predict.
+    pub done_reason: String,
     pub prompt_eval_ns: u64,
     pub load_ns: u64,
 }
@@ -185,8 +188,8 @@ impl Ollama {
         if let Some(f) = req.format {
             body["format"] = f;
         }
-        if req.think {
-            body["think"] = json!(true);
+        if let Some(t) = req.think {
+            body["think"] = t;
         }
         let resp = Self::check(self.http.post(self.url("/api/chat")).json(&body).send().await?).await?;
         let mut stream = resp.bytes_stream();
@@ -236,6 +239,7 @@ impl Ollama {
                     out.eval_ns = v["eval_duration"].as_u64().unwrap_or(0);
                     out.prompt_eval_ns = v["prompt_eval_duration"].as_u64().unwrap_or(0);
                     out.load_ns = v["load_duration"].as_u64().unwrap_or(0);
+                    out.done_reason = v["done_reason"].as_str().unwrap_or("").to_string();
                 }
             }
         }
@@ -247,10 +251,14 @@ impl Ollama {
 
     /// Non-streaming structured call constrained by a JSON schema.
     pub async fn chat_json(&self, model: &str, messages: &[Message], schema: Value, options: Value) -> Result<Value> {
-        let body = json!({
+        let mut body = json!({
             "model": model, "messages": messages, "stream": false,
             "format": schema, "options": options,
         });
+        // Thinking models reason by default; for short structured helpers that is minutes of hidden work on CPU.
+        if self.capabilities(model).await.iter().any(|c| c == "thinking") {
+            body["think"] = json!(false);
+        }
         let r = Self::check(self.http.post(self.url("/api/chat")).json(&body).send().await?).await?;
         let v: Value = r.json().await?;
         let content = v["message"]["content"].as_str().unwrap_or("");

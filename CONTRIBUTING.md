@@ -35,6 +35,16 @@ Some tests are marked `#[ignore]` because they need a running Ollama or the Clau
 
 New agent tools go in `src-tauri/src/tools.rs`. Add the name to `ALL`, a JSON schema in `spec_for`, and the implementation in `run`. Tools that change files or run commands must go through `approve()`.
 
+## Releases
+
+Releases are built by GitHub Actions (`.github/workflows/release.yml`). To publish one:
+
+1. Bump the version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`.
+2. Move the `Unreleased` notes in `CHANGELOG.md` under the new version.
+3. Commit, then tag and push: `git tag v0.3.0 && git push origin main v0.3.0`.
+
+The workflow builds a universal macOS `.dmg` and `.app`, and publishes them as a GitHub release with that version's CHANGELOG notes. To sign and notarize the build, add the `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` repository secrets.
+
 ## Pull requests
 
 1. Fork the repository and create a branch from `main`.

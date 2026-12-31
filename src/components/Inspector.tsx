@@ -1,7 +1,8 @@
 import { Activity, CheckCircle2, Circle, CircleDot, Gauge, Network } from "lucide-react";
-import { roleHue } from "../api";
+import { fmtSecs, roleHue } from "../api";
 import { Agent, Turn, useStore } from "../store";
 import { OllamaStream } from "./Live";
+import { ClaudeUsage } from "./ClaudeUsage";
 
 /** Live graph of every agent in the current turn, laid out as a tree. */
 function Constellation({ turn }: { turn: Turn }) {
@@ -34,7 +35,7 @@ function Constellation({ turn }: { turn: Turn }) {
             <g key={a.id}>
               <rect x={c.x - r} y={c.y - r} width={r * 2} height={r * 2} rx={2}
                 fill={a.status === "run" ? "none" : color} stroke={color} strokeWidth={1.5} className={a.status === "run" ? "shimmer" : ""} />
-              <text className="node-label" x={c.x} y={c.y + r + 14} textAnchor="middle">{a.name.length > 16 ? a.name.slice(0, 15) + "…" : a.name}</text>
+              <text className="node-label" x={c.x} y={a.parentId ? c.y + r + 14 : c.y - r - 7} textAnchor="middle">{a.name.length > 16 ? a.name.slice(0, 15) + "…" : a.name}</text>
             </g>
           );
         })}
@@ -45,6 +46,7 @@ function Constellation({ turn }: { turn: Turn }) {
 
 export function Inspector() {
   const turns = useStore((s) => s.turns);
+  const claudeOn = useStore((s) => !!s.config?.claude_code);
   const turn = turns[turns.length - 1];
   const agents = turn ? Object.values(turn.agents) : [];
   const out = agents.reduce((n, a) => n + (a.stats?.out ?? 0), 0);
@@ -73,9 +75,16 @@ export function Inspector() {
           <div className="stat"><b>{tps ? tps.toFixed(1) : "—"}</b><span>tokens / s</span></div>
           <div className="stat"><b>{out ? out.toLocaleString() : "—"}</b><span>tokens generated</span></div>
           <div className="stat"><b>{agents.length || "—"}</b><span>agents</span></div>
-          <div className="stat"><b>{turn ? `${secs.toFixed(0)}s` : "—"}</b><span>duration</span></div>
+          <div className="stat"><b>{turn ? fmtSecs(secs) : "—"}</b><span>duration</span></div>
         </div>
       </div>
+
+      {claudeOn && (
+        <div>
+          <div className="section-title">Claude usage</div>
+          <ClaudeUsage compact />
+        </div>
+      )}
 
       {models.size > 0 && (
         <div>

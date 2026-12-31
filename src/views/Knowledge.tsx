@@ -3,9 +3,10 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Database, FilePlus2, FolderPlus, Loader2, Paperclip, RefreshCw, Search, Trash2 } from "lucide-react";
 import { api, Collection, Hit } from "../api";
 import { useStore } from "../store";
+import { useShallow } from "zustand/react/shallow";
 
 export function Knowledge() {
-  const { config, setConfig, status, rag, notify } = useStore();
+  const { config, setConfig, status, rag, notify } = useStore(useShallow((s) => ({ config: s.config, setConfig: s.setConfig, status: s.status, rag: s.rag, notify: s.notify })));
   const [cols, setCols] = useState<Collection[]>([]);
   const [name, setName] = useState("");
   const [paths, setPaths] = useState<string[]>([]);

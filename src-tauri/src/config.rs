@@ -45,6 +45,12 @@ pub struct Config {
     pub claude_model: String,
     pub claude_budget_usd: f32,
     pub claude_timeout_secs: u64,
+    /// Run enabled git flows automatically in the workspace.
+    pub git_autopilot: bool,
+    /// Closing the window keeps Cognix running in the menu bar / system tray.
+    pub background: bool,
+    /// low | medium | high | xhigh | max: how hard agents think and how far they go.
+    pub effort: String,
 }
 
 impl Default for Config {
@@ -69,11 +75,64 @@ impl Default for Config {
             claude_model: String::new(),
             claude_budget_usd: 0.0,
             claude_timeout_secs: 1800,
+            git_autopilot: false,
+            background: true,
+            effort: "medium".into(),
         }
     }
 }
 
 impl Config {
+    fn effort_rank(&self) -> u8 {
+        match self.effort.as_str() {
+            "low" => 0,
+            "high" => 2,
+            "xhigh" => 3,
+            "max" => 4,
+            _ => 1,
+        }
+    }
+
+    /// Tool iterations per agent, scaled by effort.
+    pub fn steps(&self) -> usize {
+        let f = [0.5, 1.0, 1.5, 2.0, 2.5][self.effort_rank() as usize];
+        ((self.max_steps as f32 * f).round() as usize).max(5)
+    }
+
+    /// Reviewer/fixer rounds in Swarm.
+    pub fn verify_rounds(&self) -> usize {
+        if !self.verify {
+            return 0;
+        }
+        [0, 2, 2, 3, 3][self.effort_rank() as usize]
+    }
+
+    /// The `think` value for a chat request. Thinking models reason by default, so turning it off
+    /// has to be explicit; gpt-oss takes a level instead of a boolean.
+    pub fn think(&self, model: &str, caps: &[String]) -> Option<serde_json::Value> {
+        if !caps.iter().any(|c| c == "thinking") {
+            return None;
+        }
+        let rank = self.effort_rank();
+        if !self.show_thinking || rank == 0 {
+            return Some(serde_json::json!(false));
+        }
+        if model.contains("gpt-oss") {
+            return Some(serde_json::json!(if rank == 1 { "medium" } else { "high" }));
+        }
+        Some(serde_json::json!(true))
+    }
+
+    /// A line for the system prompt describing how thorough to be.
+    pub fn effort_hint(&self) -> &'static str {
+        match self.effort_rank() {
+            0 => "- Effort: LOW. Be fast and direct: minimal exploration, act on the most likely solution, keep answers short.\n",
+            1 => "",
+            2 => "- Effort: HIGH. Be thorough: explore the relevant code before changing it, consider edge cases, and verify with builds or tests before finishing.\n",
+            _ => "- Effort: MAXIMUM. Be exhaustive: investigate root causes, read all related code, weigh alternatives, test every change and double-check your final answer.\n",
+        }
+    }
+
     fn path() -> PathBuf {
         home().join("config.json")
     }

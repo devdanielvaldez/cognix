@@ -2,13 +2,19 @@ mod agent;
 mod catalog;
 mod claude;
 mod config;
+mod digest;
+mod docs;
 mod events;
 mod forge;
+mod git;
+mod gitflow;
+mod watch;
 mod ollama;
 mod orchestrator;
 mod rag;
 mod skills;
 mod tools;
+mod tray;
 
 use agent::{AgentSpec, Approvals, Ctx};
 use config::{home, Config};
@@ -34,6 +40,21 @@ pub struct AppState {
     rag: Arc<RagStore>,
     emit: OnceLock<Emitter>,
     warming: AtomicBool,
+    /// An agent turn is running; the git autopilot waits so it never commits half-done work.
+    turn_running: AtomicBool,
+    /// One git flow at a time.
+    git_lock: tokio::sync::Mutex<()>,
+    autopilot: tokio::sync::Mutex<gitflow::Autopilot>,
+    /// Remote watch bookkeeping per repository root.
+    watched: Mutex<HashMap<String, WatchState>>,
+}
+
+#[derive(Default, Clone)]
+struct WatchState {
+    last: Option<std::time::Instant>,
+    last_check: Option<String>,
+    last_error: Option<String>,
+    incoming: u32,
 }
 
 impl AppState {
@@ -66,8 +87,8 @@ fn make_ctx(st: &AppState, turn_id: &str, emit: Emitter, cancel: Arc<AtomicBool>
     Arc::new(Ctx {
         ollama: Ollama::new(&cfg.ollama_url),
         emit,
-        skills: Arc::new(skills::load_skills(Some(&ws))),
-        templates: Arc::new(skills::load_agent_templates(Some(&ws))),
+        skills: skills::cached(Some(&ws)).0,
+        templates: skills::cached(Some(&ws)).1,
         workspace: ws,
         rag: st.rag.clone(),
         config: cfg,
@@ -94,12 +115,13 @@ fn main_spec(id: &str, model: String, task: String) -> AgentSpec {
     }
 }
 
-async fn run_turn(st: Arc<AppState>, session_id: String, text: String, mode: String, images: Vec<String>) {
+async fn run_turn(st: Arc<AppState>, session_id: String, text: String, mode: String, images: Vec<String>, attachments: Vec<String>) {
     let cfg = st.cfg();
     let emit = st.emitter();
     let cancel = Arc::new(AtomicBool::new(false));
     *st.cancel.lock().unwrap() = cancel.clone();
     let turn_id = format!("t{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+    st.turn_running.store(true, Ordering::SeqCst);
     emit(Event::TurnStart { session_id: session_id.clone(), turn_id: turn_id.clone(), mode: mode.clone() });
 
     let ctx = make_ctx(&st, &turn_id, emit.clone(), cancel);
@@ -120,6 +142,10 @@ async fn run_turn(st: Arc<AppState>, session_id: String, text: String, mode: Str
 
     let history = st.histories.lock().unwrap().get(&session_id).cloned().unwrap_or_default();
     let work = async {
+        // Attachments: small ones go in as-is; large ones are read completely, chunk by chunk.
+        if !attachments.is_empty() {
+            content.push_str(&digest::attachments(&ctx, &attachments, &text, &turn_id).await?);
+        }
         match mode.as_str() {
             "swarm" => orchestrator::swarm(ctx.clone(), content.clone(), history.clone())
                 .await
@@ -170,13 +196,330 @@ async fn run_turn(st: Arc<AppState>, session_id: String, text: String, mode: Str
         Err(e) => (false, Some(e.to_string())),
     };
     emit(Event::TurnEnd { session_id, turn_id, ok, error });
+    st.turn_running.store(false, Ordering::SeqCst);
+    if ok && cfg.git_autopilot {
+        let flows: Vec<_> = gitflow::load().into_iter().filter(|f| f.enabled && f.trigger.kind == "after_turn").collect();
+        if !flows.is_empty() {
+            tauri::async_runtime::spawn(run_flows(st.clone(), flows, "After an agent turn"));
+        }
+    }
+}
+
+// ───────────────────────────── git ─────────────────────────────
+
+async fn run_flows(st: Arc<AppState>, flows: Vec<gitflow::Flow>, reason: &'static str) {
+    let _guard = st.git_lock.lock().await;
+    let (cfg, ws, emit) = (st.cfg(), st.workspace(), st.emitter());
+    let ollama = Ollama::new(&cfg.ollama_url);
+    for flow in &flows {
+        let runner = gitflow::Runner {
+            ws: &ws,
+            ai: gitflow::GitAi { ollama: &ollama, config: &cfg },
+            emit: &emit,
+            run_id: format!("r{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            flow,
+            reason,
+        };
+        runner.run().await;
+    }
+}
+
+/// Background loop for interval / on_change flows. Cheap when the autopilot is off.
+async fn autopilot_loop(st: Arc<AppState>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        let cfg = st.cfg();
+        if !cfg.git_autopilot || st.turn_running.load(Ordering::SeqCst) || st.git_lock.try_lock().is_err() {
+            continue;
+        }
+        let flows: Vec<_> = gitflow::load().into_iter().filter(|f| f.enabled && matches!(f.trigger.kind.as_str(), "interval" | "on_change")).collect();
+        if flows.is_empty() {
+            continue;
+        }
+        let Ok(status) = git::status(&st.workspace()).await else { continue };
+        if !status.repo || status.busy.is_some() {
+            continue;
+        }
+        let due = st.autopilot.lock().await.due(&flows, &status);
+        if !due.is_empty() {
+            run_flows(st.clone(), due, "Autopilot").await;
+        }
+    }
+}
+
+/// Fetch / document / pull one watched project and record the outcome.
+async fn watch_check(st: &Arc<AppState>, root: &str, cfg: &watch::WatchCfg, force_pull: bool) -> anyhow::Result<Option<watch::Update>> {
+    let _guard = st.git_lock.lock().await;
+    let current = git::status(&st.workspace()).await.map(|s| s.root).unwrap_or_default();
+    let config = st.cfg();
+    let emit = st.emitter();
+    let r = watch::Check {
+        root: std::path::Path::new(root),
+        cfg,
+        config: &config,
+        emit: &emit,
+        agent_busy: current == root && st.turn_running.load(Ordering::SeqCst),
+        force_pull,
+    }
+    .run()
+    .await;
+    let mut w = st.watched.lock().unwrap();
+    let e = w.entry(root.to_string()).or_default();
+    e.last = Some(std::time::Instant::now());
+    e.last_check = Some(chrono::Local::now().to_rfc3339());
+    match &r {
+        Ok(u) => {
+            e.last_error = None;
+            e.incoming = u.as_ref().filter(|u| !u.pulled).map(|u| u.commits.len() as u32).unwrap_or(0);
+        }
+        Err(err) => {
+            e.last_error = Some(err.to_string());
+            let p = std::path::Path::new(root);
+            emit(Event::GitWatch {
+                root: root.into(),
+                project: p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                kind: "error".into(),
+                count: 0,
+                detail: err.to_string(),
+            });
+        }
+    }
+    r
+}
+
+/// Background loop over every watched project, open or not.
+async fn watch_loop(st: Arc<AppState>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        for (root, cfg) in watch::load_all().into_iter().filter(|(_, c)| c.enabled) {
+            let due = st.watched.lock().unwrap().get(&root).and_then(|w| w.last).map(|t| t.elapsed().as_secs() >= cfg.interval_min.max(1) * 60).unwrap_or(true);
+            if due && std::path::Path::new(&root).is_dir() {
+                let _ = watch_check(&st, &root, &cfg, false).await;
+            }
+        }
+    }
+}
+
+async fn current_root(st: &AppState) -> R<String> {
+    let s = err(git::status(&st.workspace()).await)?;
+    if !s.repo {
+        return Err("The working folder is not a git repository".into());
+    }
+    Ok(s.root)
+}
+
+fn project(st: &AppState, root: &str, cfg: watch::WatchCfg) -> watch::Project {
+    let w = st.watched.lock().unwrap().get(root).cloned().unwrap_or_default();
+    watch::Project {
+        root: root.into(),
+        name: std::path::Path::new(root).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+        cfg,
+        last_check: w.last_check,
+        last_error: w.last_error,
+        incoming: w.incoming,
+        updates: watch::load_updates(root).len(),
+    }
 }
 
 #[tauri::command]
-async fn send_message(state: S<'_>, session_id: String, text: String, mode: String, images: Option<Vec<String>>) -> R<()> {
-    let st = state.inner().clone();
-    tauri::async_runtime::spawn(run_turn(st, session_id, text, mode, images.unwrap_or_default()));
+async fn watch_get(state: S<'_>) -> R<(watch::Project, Vec<watch::Update>)> {
+    let root = current_root(&state).await?;
+    let cfg = watch::load_all().remove(&root).unwrap_or_default();
+    let mut updates = watch::load_updates(&root);
+    updates.reverse();
+    Ok((project(&state, &root, cfg), updates))
+}
+
+#[tauri::command]
+async fn watch_set(state: S<'_>, cfg: watch::WatchCfg) -> R<watch::Project> {
+    let root = current_root(&state).await?;
+    err(watch::save_cfg(&root, &cfg))?;
+    // Check right away when it gets switched on.
+    if cfg.enabled && state.watched.lock().unwrap().get(&root).and_then(|w| w.last).is_none() {
+        let st = state.inner().clone();
+        let (r2, c2) = (root.clone(), cfg.clone());
+        tauri::async_runtime::spawn(async move {
+            let _ = watch_check(&st, &r2, &c2, false).await;
+        });
+    }
+    Ok(project(&state, &root, cfg))
+}
+
+#[tauri::command(async)]
+fn watch_projects(state: S<'_>) -> Vec<watch::Project> {
+    watch::load_all().into_iter().filter(|(_, c)| c.enabled).map(|(root, cfg)| project(&state, &root, cfg)).collect()
+}
+
+#[tauri::command(async)]
+fn watch_disable(root: String) -> R<()> {
+    let mut cfg = watch::load_all().remove(&root).unwrap_or_default();
+    cfg.enabled = false;
+    err(watch::save_cfg(&root, &cfg))
+}
+
+#[tauri::command]
+async fn watch_clear(state: S<'_>) -> R<()> {
+    watch::clear_updates(&current_root(&state).await?);
     Ok(())
+}
+
+#[tauri::command]
+async fn watch_now(state: S<'_>, pull: bool) -> R<Option<watch::Update>> {
+    let root = current_root(&state).await?;
+    let cfg = watch::load_all().remove(&root).unwrap_or_default();
+    err(watch_check(state.inner(), &root, &cfg, pull).await)
+}
+
+#[tauri::command]
+async fn git_status(state: S<'_>) -> R<git::Status> {
+    err(git::status(&state.workspace()).await)
+}
+
+#[tauri::command]
+async fn git_diff(state: S<'_>, path: String, staged: bool, untracked: bool) -> R<String> {
+    err(git::diff(&state.workspace(), &path, staged, untracked).await)
+}
+
+#[tauri::command]
+async fn git_log(state: S<'_>, limit: Option<usize>) -> R<Vec<git::Commit>> {
+    err(git::log(&state.workspace(), limit.unwrap_or(150)).await)
+}
+
+#[tauri::command]
+async fn git_show(state: S<'_>, hash: String) -> R<String> {
+    err(git::show(&state.workspace(), &hash).await)
+}
+
+#[tauri::command]
+async fn git_branches(state: S<'_>) -> R<Vec<git::Branch>> {
+    err(git::branches(&state.workspace()).await)
+}
+
+#[tauri::command]
+async fn git_stage(state: S<'_>, paths: Vec<String>) -> R<()> {
+    err(git::stage(&state.workspace(), &paths).await)
+}
+
+#[tauri::command]
+async fn git_unstage(state: S<'_>, paths: Vec<String>) -> R<()> {
+    err(git::unstage(&state.workspace(), &paths).await)
+}
+
+#[tauri::command]
+async fn git_commit(state: S<'_>, subject: String, body: String) -> R<String> {
+    err(git::commit(&state.workspace(), &subject, &body).await)
+}
+
+#[tauri::command]
+async fn git_push(state: S<'_>) -> R<String> {
+    err(git::push(&state.workspace()).await)
+}
+
+#[tauri::command]
+async fn git_pull(state: S<'_>, rebase: bool) -> R<String> {
+    err(git::pull(&state.workspace(), rebase).await)
+}
+
+#[tauri::command]
+async fn git_checkout(state: S<'_>, branch: String, create: bool) -> R<()> {
+    err(git::checkout(&state.workspace(), &branch, create).await)
+}
+
+#[tauri::command]
+async fn git_init(state: S<'_>) -> R<()> {
+    err(git::init(&state.workspace()).await)
+}
+
+#[tauri::command]
+async fn git_commit_message(state: S<'_>) -> R<(String, String)> {
+    let cfg = state.cfg();
+    let ollama = Ollama::new(&cfg.ollama_url);
+    err(gitflow::GitAi { ollama: &ollama, config: &cfg }.commit_message(&state.workspace()).await)
+}
+
+#[tauri::command]
+async fn git_repo_info(state: S<'_>) -> R<git::RepoInfo> {
+    err(git::repo_info(&state.workspace()).await)
+}
+
+#[tauri::command(async)]
+fn git_gitignore_preview(stacks: Vec<String>) -> String {
+    git::gitignore(&stacks)
+}
+
+/// Guided init / connect. Progress is reported as GitLog events of a "Repository setup" run.
+#[tauri::command]
+async fn git_setup(state: S<'_>, req: git::SetupReq) -> R<()> {
+    let st = state.inner().clone();
+    let _guard = st.git_lock.lock().await;
+    let emit = st.emitter();
+    let run_id = format!("r{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let log = |step: &str, status: &str, detail: String| {
+        emit(Event::GitLog {
+            run_id: run_id.clone(),
+            flow: "Repository setup".into(),
+            step: step.into(),
+            status: status.into(),
+            detail,
+            at: chrono::Local::now().to_rfc3339(),
+        })
+    };
+    log("flow", "start", String::new());
+    let r = git::setup(&st.workspace(), &req, &log).await;
+    log("flow", if r.is_ok() { "done" } else { "err" }, r.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+    err(r)
+}
+
+#[tauri::command(async)]
+fn git_flows() -> Vec<gitflow::Flow> {
+    gitflow::load()
+}
+
+#[tauri::command(async)]
+fn git_save_flows(flows: Vec<gitflow::Flow>) -> R<()> {
+    err(gitflow::save(&flows))
+}
+
+#[tauri::command(async)]
+fn git_flow_presets() -> Vec<gitflow::Flow> {
+    gitflow::presets()
+}
+
+#[tauri::command]
+async fn git_draft_flow(state: S<'_>, description: String) -> R<gitflow::Flow> {
+    let cfg = state.cfg();
+    let ollama = Ollama::new(&cfg.ollama_url);
+    err(gitflow::GitAi { ollama: &ollama, config: &cfg }.draft_flow(&description).await)
+}
+
+#[tauri::command]
+async fn git_run_flow(state: S<'_>, id: String) -> R<()> {
+    let flow = gitflow::load().into_iter().find(|f| f.id == id).ok_or("Flow not found")?;
+    if state.git_lock.try_lock().is_err() {
+        return Err("Another git flow is running".into());
+    }
+    tauri::async_runtime::spawn(run_flows(state.inner().clone(), vec![flow], "Run manually"));
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_message(state: S<'_>, session_id: String, text: String, mode: String, images: Option<Vec<String>>, attachments: Option<Vec<String>>) -> R<()> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn(run_turn(st, session_id, text, mode, images.unwrap_or_default(), attachments.unwrap_or_default()));
+    Ok(())
+}
+
+/// Identify files and extract a preview of their text (for the attachment chips).
+#[tauri::command]
+async fn inspect_files(paths: Vec<String>) -> Vec<docs::DocInfo> {
+    tokio::task::spawn_blocking(move || paths.iter().map(|p| docs::inspect(std::path::Path::new(p))).collect()).await.unwrap_or_default()
+}
+
+/// Pasted files have no path: store them, then inspect like any other file.
+#[tauri::command]
+async fn upload_file(name: String, data: String) -> R<docs::DocInfo> {
+    let p = err(docs::save_upload(&name, &data))?;
+    Ok(tokio::task::spawn_blocking(move || docs::inspect(&p)).await.map_err(|e| e.to_string())?)
 }
 
 /// Called while the user types: preload the main model and its prompt prefix (Agent mode only).
@@ -194,18 +537,18 @@ async fn warm_up(state: S<'_>, session_id: String) -> R<()> {
     err(r)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn cancel_turn(state: S<'_>) {
     state.cancel.lock().unwrap().store(true, Ordering::Relaxed);
     state.approvals.deny_all();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn respond_approval(state: S<'_>, id: String, decision: String, tool: Option<String>) {
     state.approvals.respond(&id, &decision, tool.as_deref());
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn undo_last_turn(state: S<'_>, session_id: String) -> R<Vec<String>> {
     let files = state.undo.lock().unwrap().get_mut(&session_id).and_then(|v| v.pop()).ok_or("Nothing to undo")?;
     let mut restored = vec![];
@@ -221,7 +564,7 @@ fn undo_last_turn(state: S<'_>, session_id: String) -> R<Vec<String>> {
     Ok(restored)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn undo_depth(state: S<'_>, session_id: String) -> usize {
     state.undo.lock().unwrap().get(&session_id).map_or(0, |v| v.len())
 }
@@ -234,7 +577,7 @@ fn sessions_dir() -> PathBuf {
     d
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_sessions() -> Vec<Value> {
     let mut out: Vec<Value> = std::fs::read_dir(sessions_dir())
         .into_iter()
@@ -248,7 +591,7 @@ fn list_sessions() -> Vec<Value> {
     out
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_session(state: S<'_>, id: String, title: String, ui: Value) -> R<()> {
     let history = state.histories.lock().unwrap().get(&id).cloned().unwrap_or_default();
     let v = json!({
@@ -258,7 +601,7 @@ fn save_session(state: S<'_>, id: String, title: String, ui: Value) -> R<()> {
     err(std::fs::write(sessions_dir().join(format!("{id}.json")), v.to_string()).map_err(Into::into))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn load_session(state: S<'_>, id: String) -> R<Value> {
     let t = std::fs::read_to_string(sessions_dir().join(format!("{id}.json"))).map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
@@ -267,36 +610,62 @@ fn load_session(state: S<'_>, id: String) -> R<Value> {
     Ok(v["ui"].clone())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_session(state: S<'_>, id: String) {
     state.histories.lock().unwrap().remove(&id);
     let _ = std::fs::remove_file(sessions_dir().join(format!("{id}.json")));
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_session(state: S<'_>, id: String) {
     state.histories.lock().unwrap().remove(&id);
 }
 
 // ───────────────────────────── config & models ─────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_config(state: S<'_>) -> Config {
     state.cfg()
 }
 
-#[tauri::command]
-fn save_config(state: S<'_>, config: Config) -> R<Config> {
+#[tauri::command(async)]
+fn save_config(app: tauri::AppHandle, state: S<'_>, config: Config) -> R<Config> {
+    let c = store_config(state, config)?;
+    tray::sync_items(&app, &c);
+    Ok(c)
+}
+
+fn store_config(state: S<'_>, config: Config) -> R<Config> {
     err(config.save())?;
     *state.config.write().unwrap() = config.clone();
     Ok(config)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+fn autostart_get(app: tauri::AppHandle) -> bool {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+#[tauri::command(async)]
+fn autostart_set(app: tauri::AppHandle, enabled: bool) -> R<bool> {
+    use tauri_plugin_autostart::ManagerExt;
+    let l = app.autolaunch();
+    let r = if enabled { l.enable() } else { l.disable() };
+    r.map_err(|e| e.to_string())?;
+    Ok(l.is_enabled().unwrap_or(enabled))
+}
+
+#[tauri::command(async)]
 fn set_workspace(state: S<'_>, path: String) -> R<Config> {
     let mut c = state.cfg();
     c.workspace = Some(path);
-    save_config(state, c)
+    store_config(state, c)
+}
+
+#[tauri::command]
+async fn claude_usage(state: S<'_>) -> R<claude::Usage> {
+    Ok(claude::usage(&state.cfg()).await)
 }
 
 #[tauri::command]
@@ -333,10 +702,10 @@ async fn auto_assign_roles(state: S<'_>) -> R<Config> {
         .collect();
     let mut c = state.cfg();
     c.roles = config::auto_assign(&list);
-    save_config(state, c)
+    store_config(state, c)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn model_catalog() -> Value {
     let hw = catalog::hardware();
     let ram = hw["ram_gb"].as_f64().unwrap_or(8.0);
@@ -368,35 +737,39 @@ async fn delete_model(state: S<'_>, model: String) -> R<()> {
 
 // ───────────────────────────── skills ─────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_skills(state: S<'_>) -> Vec<skills::Skill> {
-    skills::load_skills(Some(&state.workspace()))
+    skills::cached(Some(&state.workspace())).0.as_ref().clone()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_agent_templates(state: S<'_>) -> Vec<skills::AgentTemplate> {
-    skills::load_agent_templates(Some(&state.workspace()))
+    skills::cached(Some(&state.workspace())).1.as_ref().clone()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_text(path: String) -> R<String> {
     std::fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_skill(state: S<'_>, name: String, description: String, instructions: String, scope: String) -> R<String> {
     let dir = if scope == "project" { state.workspace().join(".cognix/skills") } else { skills::cognix_skills_dir() };
-    err(skills::create_skill(&dir, &name, &description, &instructions)).map(|p| p.to_string_lossy().into())
+    let r = err(skills::create_skill(&dir, &name, &description, &instructions)).map(|p| p.to_string_lossy().into());
+    skills::invalidate();
+    r
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_skill(path: String) -> R<()> {
     let p = PathBuf::from(&path);
     let allowed = p.starts_with(skills::cognix_skills_dir()) || path.contains("/.cognix/skills/");
     if !allowed {
         return Err("Only Cognix skills can be deleted here; Claude Code skills are left untouched.".into());
     }
-    std::fs::remove_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())
+    let r = std::fs::remove_dir_all(p.parent().unwrap()).map_err(|e| e.to_string());
+    skills::invalidate();
+    r
 }
 
 /// Ask a local model to draft a SKILL.md from a plain-language idea.
@@ -423,7 +796,7 @@ async fn draft_skill(state: S<'_>, idea: String) -> R<Value> {
 
 // ───────────────────────────── knowledge (RAG) ─────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rag_list(state: S<'_>) -> Vec<rag::CollectionInfo> {
     state.rag.list()
 }
@@ -440,7 +813,7 @@ async fn rag_search(state: S<'_>, name: String, query: String, k: Option<usize>)
     err(state.rag.search(&state.ollama(), &name, &query, k.unwrap_or(6)).await)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rag_delete(state: S<'_>, name: String) -> R<()> {
     err(state.rag.delete(&name))
 }
@@ -452,12 +825,12 @@ async fn forge_detect() -> forge::Backends {
     forge::detect().await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn forge_datasets() -> Vec<forge::DatasetInfo> {
     forge::list_datasets()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn forge_examples(name: String) -> Vec<Value> {
     forge::read_examples(&name).into_iter().take(50).collect()
 }
@@ -468,12 +841,12 @@ async fn forge_synthesize(state: S<'_>, name: String, collection: String, model:
     err(forge::synthesize(&state.ollama(), &state.rag, &state.emitter(), &name, &collection, &m, &system, max_chunks, pairs, state.cfg().num_ctx).await)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn forge_import_jsonl(name: String, path: String) -> R<forge::DatasetInfo> {
     err(forge::import_jsonl(&name, &path))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn forge_add_example(name: String, system: String, prompt: String, response: String) -> R<forge::DatasetInfo> {
     err(forge::add_example(&name, &system, &prompt, &response))
 }
@@ -496,7 +869,7 @@ async fn forge_train(state: S<'_>, req: Value) -> R<String> {
     err(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn forge_export(req: Value) -> R<String> {
     let r: forge::TrainReq = serde_json::from_value(req).map_err(|e| e.to_string())?;
     err(forge::export_bundle(&r))
@@ -513,27 +886,62 @@ pub fn run() {
     let state = Arc::new(AppState { config: RwLock::new(Config::load()), ..Default::default() });
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        // Launched at login with --background: start in the menu bar without opening the window.
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--background"])))
         .manage(state)
         .setup(|app| {
             let handle = app.handle().clone();
-            let st = app.state::<Arc<AppState>>();
+            let st = app.state::<Arc<AppState>>().inner().clone();
+            let h2 = handle.clone();
             let _ = st.emit.set(Arc::new(move |e: Event| {
-                let _ = handle.emit("cognix", &e);
+                tray::notify(&h2, &e);
+                let _ = h2.emit("cognix", &e);
             }));
+            let items = tray::build(&handle, &st)?;
+            app.manage(items);
+            if std::env::args().any(|a| a == "--background") {
+                tray::hide_window(&handle);
+            }
+            let ws = st.workspace();
+            std::thread::spawn(move || {
+                skills::cached(Some(&ws));
+            });
+            tauri::async_runtime::spawn(autopilot_loop(st.clone()));
+            tauri::async_runtime::spawn(watch_loop(st));
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let st = window.state::<Arc<AppState>>();
+                if st.cfg().background {
+                    api.prevent_close();
+                    tray::hide_window(window.app_handle());
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
-            send_message, warm_up, cancel_turn, respond_approval, undo_last_turn, undo_depth,
+            send_message, inspect_files, upload_file, warm_up, cancel_turn, respond_approval, undo_last_turn, undo_depth,
             list_sessions, save_session, load_session, delete_session, clear_session,
-            get_config, save_config, set_workspace, ollama_status, claude_status, model_capabilities, auto_assign_roles,
+            get_config, save_config, set_workspace, ollama_status, claude_status, claude_usage, model_capabilities, auto_assign_roles,
             model_catalog, pull_model, delete_model,
             list_skills, list_agent_templates, read_text, create_skill, delete_skill, draft_skill,
             rag_list, rag_index, rag_search, rag_delete,
             forge_detect, forge_datasets, forge_examples, forge_synthesize, forge_import_jsonl, forge_add_example,
             forge_bake, forge_train, forge_export, forge_import_model,
+            git_status, git_diff, git_log, git_show, git_branches, git_stage, git_unstage, git_commit, git_push, git_pull,
+            git_checkout, git_init, git_repo_info, git_gitignore_preview, git_setup, git_commit_message, git_flows, git_save_flows, watch_get, watch_set, watch_projects, watch_disable, watch_clear, watch_now, autostart_get, autostart_set, git_flow_presets, git_draft_flow, git_run_flow,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Cognix");
+        .build(tauri::generate_context!())
+        .expect("error while building Cognix")
+        .run(|app, event| {
+            // macOS: clicking the Dock icon while the window is hidden brings it back.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                tray::show_window(app);
+            }
+            let _ = (app, event);
+        });
 }
 
 // ───────────────────────────── headless CLI ─────────────────────────────
@@ -659,13 +1067,216 @@ pub async fn headless(prompt: String, mode: String, workspace: PathBuf, permissi
         }
         cli_print(&approvals, &last, e)
     }));
-    run_turn(st, "cli".into(), prompt, mode, vec![]).await;
+    run_turn(st, "cli".into(), prompt, mode, vec![], vec![]).await;
     if ok.load(Ordering::Relaxed) { 0 } else { 1 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Real model, several minutes on CPU: COGNIX_TEST_MODEL=qwen3:4b cargo test digest_reads_every_part -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn digest_reads_every_part() {
+        let dir = std::env::temp_dir().join(format!("cognix-digest-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Varied, realistic-looking prose (identical repeated sentences make small models loop).
+        let filler = |topic: &str| {
+            let subjects = ["The facilities team", "Regional staff", "The audit group", "Procurement", "The help desk", "Field engineers"];
+            let verbs = ["reviewed", "updated", "documented", "scheduled", "summarized", "discussed"];
+            let objects = ["maintenance windows", "shift rotations", "supplier contracts", "training sessions", "ticket backlogs", "safety drills"];
+            let mut t = format!("{topic} ");
+            for i in 0..36 {
+                t.push_str(&format!("{} {} the {} for week {}. ", subjects[i % 6], verbs[(i / 2) % 6], objects[(i * 5) % 6], i + 1));
+            }
+            t
+        };
+        let doc = format!(
+            "# Annual operations report\n\n## Section 1\n{}\nThe internal codename of the new platform is ORION-7.\n{}\n\n## Section 2\n{}\nThe approved hardware budget is exactly $48,250.\n{}\n\n## Section 3\n{}\nThe production launch date is March 14, 2027.\n{}\n",
+            filler("Intro."), filler("More."), filler("Finance."), filler("More."), filler("Timeline."), filler("End.")
+        );
+        let path = dir.join("report.md");
+        std::fs::write(&path, &doc).unwrap();
+
+        let mut cfg = Config::load();
+        cfg.num_ctx = 3072;
+        cfg.show_thinking = true;
+        cfg.effort = "medium".into();
+        if let Ok(m) = std::env::var("COGNIX_TEST_MODEL") {
+            cfg.roles.fast = m;
+        }
+        let st = Arc::new(AppState { config: RwLock::new(cfg), ..Default::default() });
+        let tokens = Arc::new(Mutex::new(String::new()));
+        let t2 = tokens.clone();
+        let ctx = make_ctx(&st, "t-digest", Arc::new(move |e: Event| if let Event::Token { text, .. } = e { t2.lock().unwrap().push_str(&text) }), Arc::new(AtomicBool::new(false)));
+        let t = std::time::Instant::now();
+        let block = digest::attachments(&ctx, &[path.to_string_lossy().into()], "List the codename, the budget and the launch date.", "t-digest").await.unwrap();
+        println!("doc {} chars → {:.0}s\n{block}", doc.len(), t.elapsed().as_secs_f64());
+        assert!(block.contains("parts=\""), "expected chunked reading");
+        for fact in ["ORION-7", "48,250", "March 14"] {
+            assert!(block.contains(fact), "missing {fact}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn time_skill_loading() {
+        for _ in 0..2 {
+            let t = std::time::Instant::now();
+            let s = skills::load_skills(None);
+            let a = skills::load_agent_templates(None);
+            println!("{} skills, {} templates in {:?}", s.len(), a.len(), t.elapsed());
+        }
+    }
+
+    #[test]
+    fn effort_controls_reasoning_and_steps() {
+        let caps = vec!["completion".to_string(), "thinking".to_string()];
+        let mut c = Config { effort: "low".into(), ..Default::default() };
+        assert_eq!(c.think("qwen3:8b", &caps), Some(serde_json::json!(false)));
+        assert_eq!(c.steps(), 20);
+        assert_eq!(c.verify_rounds(), 0);
+        c.effort = "medium".into();
+        assert_eq!(c.think("qwen3:8b", &caps), Some(serde_json::json!(true)));
+        assert_eq!(c.think("gpt-oss:20b", &caps), Some(serde_json::json!("medium")));
+        assert_eq!(c.think("llama3.1:8b", &["completion".to_string()]), None);
+        c.effort = "max".into();
+        assert_eq!(c.think("gpt-oss:20b", &caps), Some(serde_json::json!("high")));
+        assert_eq!((c.steps(), c.verify_rounds()), (100, 3));
+    }
+
+    #[tokio::test]
+    async fn watch_documents_and_pulls_remote_changes() {
+        let base = std::env::temp_dir().join(format!("cognix-watch-{}", uuid::Uuid::new_v4().simple()));
+        let (remote, a, b) = (base.join("remote.git"), base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&base).unwrap();
+        let sh = |dir: &std::path::Path, args: &[&str]| {
+            let o = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(o.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&o.stderr));
+        };
+        sh(&base, &["init", "--bare", "-b", "main", remote.to_str().unwrap()]);
+        for d in [&a, &b] {
+            sh(&base, &["clone", "-q", remote.to_str().unwrap(), d.to_str().unwrap()]);
+            sh(d, &["config", "user.email", "t@example.com"]);
+            sh(d, &["config", "user.name", "Test"]);
+        }
+        std::fs::write(a.join("readme.md"), "v1\n").unwrap();
+        sh(&a, &["add", "-A"]);
+        sh(&a, &["commit", "-qm", "init"]);
+        sh(&a, &["push", "-q", "-u", "origin", "main"]);
+        sh(&b, &["pull", "-q", "origin", "main"]);
+        sh(&b, &["branch", "-q", "--set-upstream-to=origin/main", "main"]);
+        // A teammate pushes two commits.
+        std::fs::write(a.join("api.rs"), "pub fn f() {}\n").unwrap();
+        sh(&a, &["add", "-A"]);
+        sh(&a, &["commit", "-qm", "feat: add api"]);
+        std::fs::write(a.join("readme.md"), "v2\n").unwrap();
+        sh(&a, &["commit", "-qam", "docs: update readme"]);
+        sh(&a, &["push", "-q"]);
+
+        let config = Config::default();
+        let emit: Emitter = Arc::new(|_| {});
+        // AI summaries are off here: this test is about fetch/document/pull, not the model.
+        let cfg = watch::WatchCfg { enabled: true, document: true, ..Default::default() };
+        let config = Config { roles: config::Roles { fast: "none".into(), ..Default::default() }, ollama_url: "http://127.0.0.1:9".into(), ..config };
+        let check = |force| watch::Check { root: &b, cfg: &cfg, config: &config, emit: &emit, agent_busy: false, force_pull: force };
+
+        // Uncommitted work blocks a fast-forward pull, but the update is still documented.
+        std::fs::write(b.join("wip.txt"), "draft\n").unwrap();
+        let u = check(false).run().await.unwrap().expect("incoming update");
+        assert_eq!(u.commits.len(), 2);
+        assert!(!u.pulled && u.note.contains("uncommitted"), "note: {}", u.note);
+        let doc = std::fs::read_to_string(b.join(".cognix/UPDATES.md")).unwrap();
+        assert!(doc.contains("feat: add api") && doc.contains("2 new commits"));
+
+        // Once the tree is clean, the same update is pulled (not documented twice).
+        std::fs::remove_file(b.join("wip.txt")).unwrap();
+        let u = check(false).run().await.unwrap().expect("update");
+        assert!(u.pulled, "note: {}", u.note);
+        assert_eq!(std::fs::read_to_string(b.join("readme.md")).unwrap(), "v2\n");
+        assert_eq!(watch::load_updates(&git::status(&b).await.unwrap().root).len(), 1);
+        // The doc file is excluded locally, so the tree stays clean.
+        assert!(!git::status(&b).await.unwrap().dirty());
+        assert!(check(false).run().await.unwrap().is_none());
+        watch::clear_updates(&git::status(&b).await.unwrap().root);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn git_setup_detects_stack_and_keeps_secrets_out() {
+        let ws = std::env::temp_dir().join(format!("cognix-setup-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(ws.join("node_modules/x")).unwrap();
+        std::fs::write(ws.join("package.json"), "{}").unwrap();
+        std::fs::write(ws.join("index.js"), "console.log(1)\n").unwrap();
+        std::fs::write(ws.join(".env"), "API_KEY=secret\n").unwrap();
+        std::fs::write(ws.join("node_modules/x/i.js"), "x").unwrap();
+
+        let info = git::repo_info(&ws).await.unwrap();
+        assert!(!info.repo && info.stacks == vec!["node".to_string()]);
+        assert_eq!(info.sensitive, vec![".env".to_string()]);
+
+        let req = git::SetupReq {
+            init: true, branch: "main".into(), gitignore: true, stacks: info.stacks.clone(),
+            user_name: "Test".into(), user_email: "t@example.com".into(), initial_commit: true, ..Default::default()
+        };
+        git::setup(&ws, &req, |_, _, _| {}).await.unwrap();
+        let files = git::git(&ws, &["ls-files"]).await.unwrap();
+        assert!(files.contains("index.js") && files.contains(".gitignore") && files.contains("package.json"));
+        assert!(!files.contains(".env") && !files.contains("node_modules"), "committed: {files}");
+        let info = git::repo_info(&ws).await.unwrap();
+        assert!(info.repo && info.has_commits && info.sensitive.is_empty());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn git_flow_branches_stages_and_commits() {
+        let ws = std::env::temp_dir().join(format!("cognix-git-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&ws).unwrap();
+        git::init(&ws).await.unwrap();
+        git::git(&ws, &["config", "user.email", "t@example.com"]).await.unwrap();
+        git::git(&ws, &["config", "user.name", "Test"]).await.unwrap();
+        std::fs::write(ws.join("app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("notes file.md"), "hi\n").unwrap();
+
+        let st = git::status(&ws).await.unwrap();
+        assert!(st.repo && st.branch == "main" && st.files.len() == 2 && st.files.iter().all(|f| f.untracked));
+
+        let step = |k: &str| gitflow::Step { kind: k.into(), ai: false, ..Default::default() };
+        let mut flow = gitflow::Flow { name: "t".into(), steps: vec![step("stage"), step("commit")], ..Default::default() };
+        let (cfg, emit): (Config, Emitter) = (Config::default(), Arc::new(|_| {}));
+        let ollama = Ollama::new(&cfg.ollama_url);
+        let run = |flow: &gitflow::Flow| {
+            let (ws, ollama, cfg, emit, flow) = (ws.clone(), ollama.clone(), cfg.clone(), emit.clone(), flow.clone());
+            async move {
+                gitflow::Runner { ws: &ws, ai: gitflow::GitAi { ollama: &ollama, config: &cfg }, emit: &emit, run_id: "r".into(), flow: &flow, reason: "test" }
+                    .run()
+                    .await
+            }
+        };
+        // Committing straight to main is refused without a branch step.
+        assert!(!run(&flow).await);
+        assert!(git::log(&ws, 5).await.unwrap().is_empty());
+
+        flow.steps.insert(0, step("branch"));
+        assert!(run(&flow).await);
+        let st = git::status(&ws).await.unwrap();
+        assert!(st.branch.starts_with("cognix/"), "branch was {}", st.branch);
+        assert!(!st.dirty());
+        let log = git::log(&ws, 5).await.unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].subject.starts_with("chore: checkpoint"));
+
+        // Rename + modify shows up with the right letters.
+        git::git(&ws, &["mv", "app.rs", "main.rs"]).await.unwrap();
+        std::fs::write(ws.join("notes file.md"), "changed\n").unwrap();
+        let st = git::status(&ws).await.unwrap();
+        let renamed = st.files.iter().find(|f| f.path == "main.rs").unwrap();
+        assert_eq!((renamed.x.as_str(), renamed.orig.as_deref()), ("R", Some("app.rs")));
+        assert!(st.files.iter().any(|f| f.path == "notes file.md" && f.y == "M" && !f.staged));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 
     // Needs Ollama with the configured main model: cargo test warm_then_turn -- --ignored --nocapture
     #[tokio::test]
@@ -689,7 +1300,7 @@ mod tests {
         agent::warm(&ctx, &spec, vec![]).await.unwrap();
         println!("warm-up: {:.1}s", t.elapsed().as_secs_f64());
         let t = std::time::Instant::now();
-        run_turn(st.clone(), "warm-test".into(), "hola".into(), "agent".into(), vec![]).await;
+        run_turn(st.clone(), "warm-test".into(), "hola".into(), "agent".into(), vec![], vec![]).await;
         println!("turn: {:.1}s · (prompt tok, prompt s, load s) = {:?}", t.elapsed().as_secs_f64(), stats.lock().unwrap());
     }
 

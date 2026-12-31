@@ -1,13 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  ArrowUp, Bot, Copy, Pencil, RefreshCw, FolderOpen, GraduationCap, ImagePlus, Network, Paperclip, RotateCcw, Scale,
-  ShieldCheck, ShieldAlert, Eye, Square, Users, Workflow, Zap, X, AlertTriangle,
+  ArrowUp, Bot, Copy, Pencil, RefreshCw, FolderOpen, GraduationCap, Network, Paperclip, RotateCcw, Scale,
+  ShieldCheck, ShieldAlert, Eye, Square, Users, Workflow, Zap, AlertTriangle,
+  PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Gauge, Check,
 } from "lucide-react";
-import { api, Mode } from "../api";
+import { api, cleanTitle, Effort, Mode } from "../api";
 import { Turn, useStore } from "../store";
+import { useShallow } from "zustand/react/shallow";
 import { Items } from "./AgentStream";
 import { Markdown } from "./Markdown";
+import { GitChip, RepoPrompt } from "../views/Git";
+import { Attachment, AttachmentChip } from "./Attachments";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 const MODES: { id: Mode; label: string; icon: any; hint: string }[] = [
   { id: "agent", label: "Agent", icon: Bot, hint: "One tool-using agent that spawns sub-agents when it needs them" },
@@ -20,6 +25,46 @@ const PERMS = {
   auto: { label: "Auto", icon: ShieldAlert, next: "plan" },
   plan: { label: "Plan only", icon: Eye, next: "ask" },
 } as const;
+
+export const EFFORTS: { id: Effort; label: string; hint: string }[] = [
+  { id: "low", label: "Low", hint: "Fastest. No reasoning, fewer steps, acts directly" },
+  { id: "medium", label: "Medium", hint: "Balanced default" },
+  { id: "high", label: "High", hint: "Explores and verifies before finishing, more steps" },
+  { id: "xhigh", label: "XHigh", hint: "Deeper reasoning and an extra review round in Swarm" },
+  { id: "max", label: "Max", hint: "Exhaustive. Slowest on CPU" },
+];
+
+function EffortPicker() {
+  const { config, setConfig } = useStore(useShallow((s) => ({ config: s.config, setConfig: s.setConfig })));
+  const [open, setOpen] = useState(false);
+  const cur = EFFORTS.find((e) => e.id === (config?.effort ?? "medium")) ?? EFFORTS[1];
+  const pick = async (id: Effort) => {
+    setOpen(false);
+    if (config && id !== config.effort) setConfig(await api.saveConfig({ ...config, effort: id }));
+  };
+  return (
+    <div style={{ position: "relative" }}>
+      <button className={`btn ghost sm effort-btn e-${cur.id}`} onClick={() => setOpen(!open)} title="How hard the agents think. Also passed to Claude Code">
+        <Gauge size={13} /> {cur.label}
+      </button>
+      {open && (
+        <>
+          <div className="menu-backdrop" onClick={() => setOpen(false)} />
+          <div className="menu up">
+            <div className="pal-group">Effort</div>
+            {EFFORTS.map((e) => (
+              <div key={e.id} className={`menu-item${e.id === cur.id ? " on" : ""}`} onClick={() => pick(e.id)}>
+                <span className={`effort-dots e-${e.id}`}><i /><i /><i /><i /><i /></span>
+                <div className="grow"><div>{e.label}</div><div className="dim" style={{ fontSize: 11.5 }}>{e.hint}</div></div>
+                {e.id === cur.id && <Check size={13} />}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
 
 const SLASH = [
   { cmd: "/swarm", desc: "Run this message with a team of agents" },
@@ -80,7 +125,7 @@ function Hero({ onPick }: { onPick: (t: string, m: Mode) => void }) {
   );
 }
 
-function TurnView({ turn, index, last, onEdit }: { turn: Turn; index: number; last: boolean; onEdit: (t: Turn) => void }) {
+const TurnView = memo(function TurnView({ turn, index, last, onEdit }: { turn: Turn; index: number; last: boolean; onEdit: (t: Turn) => void }) {
   const root = turn.rootId ? turn.agents[turn.rootId] : undefined;
   const notify = useStore((s) => s.notify);
   const running = useStore((s) => s.running);
@@ -104,6 +149,9 @@ function TurnView({ turn, index, last, onEdit }: { turn: Turn; index: number; la
       <div className="user-msg">
         <Markdown text={turn.user} />
         {turn.images.map((src, i) => <img key={i} src={`data:image/png;base64,${src}`} />)}
+        {turn.docs?.some((d) => d.kind !== "image") && (
+          <div className="attach-row in-turn">{turn.docs.filter((d) => d.kind !== "image").map((d) => <AttachmentChip key={d.path} a={d as Attachment} />)}</div>
+        )}
       </div>
       {turn.mode !== "agent" && <span className="chip violet mode-tag">{turn.mode === "swarm" ? "Swarm" : "Council"}</span>}
       <div className={`assistant${turn.status === "run" ? " live" : ""}`}>
@@ -135,10 +183,10 @@ function TurnView({ turn, index, last, onEdit }: { turn: Turn; index: number; la
       )}
     </div>
   );
-}
+});
 
 function UndoButton() {
-  const { sessionId, notify } = useStore();
+  const { sessionId, notify } = useStore(useShallow((s) => ({ sessionId: s.sessionId, notify: s.notify })));
   const [depth, setDepth] = useState(0);
   useEffect(() => { api.undoDepth(sessionId).then(setDepth).catch(() => {}); }, [sessionId]);
   if (!depth) return null;
@@ -151,12 +199,12 @@ function UndoButton() {
 }
 
 function Composer({ preset }: { preset: { text: string; n: number } }) {
-  const { running, mode, setMode, send, config, setConfig, sessionId, notify, newSession } = useStore();
+  const { running, mode, setMode, send, config, setConfig, sessionId, notify, newSession } = useStore(useShallow((s) => ({ running: s.running, mode: s.mode, setMode: s.setMode, send: s.send, config: s.config, setConfig: s.setConfig, sessionId: s.sessionId, notify: s.notify, newSession: s.newSession })));
   const [text, setText] = useState("");
-  const [images, setImages] = useState<string[]>([]);
+  const [atts, setAtts] = useState<Attachment[]>([]);
+  const [dropping, setDropping] = useState(false);
   const [sel, setSel] = useState(0);
   const ta = useRef<HTMLTextAreaElement>(null);
-  const file = useRef<HTMLInputElement>(null);
 
   useEffect(() => { if (preset.n) { setText(preset.text); ta.current?.focus(); } }, [preset]);
   useEffect(() => {
@@ -175,9 +223,36 @@ function Composer({ preset }: { preset: { text: string; n: number } }) {
 
   const slash = text.startsWith("/") && !text.includes(" ") ? SLASH.filter((s) => s.cmd.startsWith(text)) : [];
 
+  const addPaths = async (paths: string[]) => {
+    if (!paths.length) return;
+    const placeholders: Attachment[] = paths.map((p) => ({ name: p.split("/").pop() ?? p, path: p, kind: "binary", label: "", mime: "", size: 0, chars: 0, preview: "", image_b64: null, error: null, loading: true }));
+    setAtts((xs) => [...xs, ...placeholders]);
+    try {
+      const info = await api.inspectFiles(paths);
+      setAtts((xs) => xs.map((x) => info.find((d) => d.path === x.path && x.loading) ?? x));
+    } catch (e) { notify(String(e), "err"); setAtts((xs) => xs.filter((x) => !x.loading)); }
+  };
+
+  // Files dropped anywhere on the window (Tauri gives real paths, so nothing is copied).
+  useEffect(() => {
+    const un = getCurrentWebview().onDragDropEvent((e) => {
+      const p = e.payload;
+      if (p.type === "enter" || p.type === "over") setDropping(true);
+      else if (p.type === "leave") setDropping(false);
+      else if (p.type === "drop") { setDropping(false); addPaths(p.paths); }
+    });
+    return () => { un.then((f) => f()); };
+  }, []);
+
+  const pickFiles = async () => {
+    const r = await open({ multiple: true, title: "Attach files" });
+    if (r) addPaths(Array.isArray(r) ? r : [r]);
+  };
+
   const submit = async () => {
     let t = text.trim();
-    if (!t || running) return;
+    if (!t && atts.length) t = "Take a look at the attached files.";
+    if (!t || running || atts.some((a) => a.loading)) return;
     let m: Mode = mode;
     const [cmd, ...rest] = t.split(" ");
     const arg = rest.join(" ").trim();
@@ -202,8 +277,10 @@ function Composer({ preset }: { preset: { text: string; n: number } }) {
       const [name, ...task] = arg.split(" ");
       t = `Load the skill "${name}" with use_skill and follow it for: ${task.join(" ") || "the current task"}`;
     }
-    setText(""); setImages([]);
-    await send(t, images, m);
+    const images = atts.filter((a) => a.kind === "image" && a.image_b64).map((a) => a.image_b64!);
+    const docs = atts.filter((a) => !a.loading);
+    setText(""); setAtts([]);
+    await send(t, images, m, docs);
   };
 
   const onKey = (e: React.KeyboardEvent) => {
@@ -215,11 +292,15 @@ function Composer({ preset }: { preset: { text: string; n: number } }) {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); }
   };
 
-  const addImages = (files: FileList | null) => {
+  // Pasted files have no path on disk: upload them, then treat them like any other attachment.
+  const addFiles = (files: FileList | null) => {
     if (!files) return;
     for (const f of Array.from(files)) {
       const r = new FileReader();
-      r.onload = () => setImages((xs) => [...xs, String(r.result).split(",")[1]]);
+      r.onload = async () => {
+        try { const d = await api.uploadFile(f.name || "pasted", String(r.result).split(",")[1] ?? ""); setAtts((xs) => [...xs, d]); }
+        catch (e) { notify(String(e), "err"); }
+      };
       r.readAsDataURL(f);
     }
   };
@@ -239,14 +320,10 @@ function Composer({ preset }: { preset: { text: string; n: number } }) {
             ))}
           </div>
         )}
-        {images.length > 0 && (
+        {dropping && <div className="drop-zone"><Paperclip size={16} /> Drop files to attach: documents, spreadsheets, PDFs, code, images…</div>}
+        {atts.length > 0 && (
           <div className="attach-row">
-            {images.map((src, i) => (
-              <div key={i} style={{ position: "relative" }}>
-                <img src={`data:image/png;base64,${src}`} />
-                <button className="btn sm icon" style={{ position: "absolute", top: -8, right: -8, width: 22, height: 22, borderRadius: 11 }} onClick={() => setImages(images.filter((_, j) => j !== i))}><X size={11} /></button>
-              </div>
-            ))}
+            {atts.map((a, i) => <AttachmentChip key={a.path + i} a={a} onRemove={() => setAtts(atts.filter((_, j) => j !== i))} />)}
           </div>
         )}
         <textarea
@@ -255,7 +332,7 @@ function Composer({ preset }: { preset: { text: string; n: number } }) {
           placeholder={mode === "swarm" ? "Describe a big goal; the architect will assemble the team…" : mode === "council" ? "Ask the model council a hard question…" : "Ask for anything: code, debugging, research…  ( / for commands )"}
           onChange={(e) => { setText(e.target.value); setSel(0); }}
           onKeyDown={onKey}
-          onPaste={(e) => e.clipboardData.files.length && addImages(e.clipboardData.files)}
+          onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } }}
           rows={1}
           autoFocus
         />
@@ -267,28 +344,29 @@ function Composer({ preset }: { preset: { text: string; n: number } }) {
               </button>
             ))}
           </div>
+          <EffortPicker />
           <button className="btn ghost sm" onClick={cyclePerm} title="Permissions for writing files and running commands">
             <perm.icon size={13} /> {perm.label}
           </button>
-          <button className="btn ghost sm icon" onClick={() => file.current?.click()} title="Attach image (uses the vision model)"><ImagePlus size={14} /></button>
-          <input ref={file} type="file" accept="image/*" multiple hidden onChange={(e) => addImages(e.target.files)} />
+          <button className="btn ghost sm icon" onClick={pickFiles} title="Attach files: any document, spreadsheet, PDF, code or image (or drop / paste them)"><Paperclip size={14} /></button>
           <div className="grow" />
           {config?.rag_auto.length ? <span className="chip cyan" title="Knowledge collections attached automatically"><Paperclip size={11} /> {config.rag_auto.length} KB</span> : null}
           {running ? (
             <button className="send stop" onClick={stop} title="Stop (Esc)"><Square size={12} fill="currentColor" /></button>
           ) : (
-            <button className="send" onClick={submit} disabled={!text.trim()}><ArrowUp size={16} strokeWidth={2.25} /></button>
+            <button className="send" onClick={submit} disabled={(!text.trim() && !atts.length) || atts.some((a) => a.loading)}><ArrowUp size={16} strokeWidth={2.25} /></button>
           )}
         </div>
       </div>
-      <div className="hint"><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>Esc</kbd> stop · <kbd>/</kbd> commands</div>
+      <div className="hint"><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>Esc</kbd> stop · <kbd>/</kbd> commands · <kbd>⌘K</kbd> palette</div>
     </div>
   );
 }
 
 export function Chat() {
-  const { turns, config, setConfig, notify, title } = useStore();
+  const { turns, config, setConfig, notify, title, panels, togglePanel } = useStore(useShallow((s) => ({ turns: s.turns, config: s.config, setConfig: s.setConfig, notify: s.notify, title: s.title, panels: s.panels, togglePanel: s.togglePanel })));
   const [preset, setPreset] = useState({ text: "", n: 0 });
+  const onEdit = useCallback((x: Turn) => { useStore.getState().setMode(x.mode); setPreset({ text: x.user, n: Date.now() }); }, []);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
 
@@ -311,13 +389,21 @@ export function Chat() {
   return (
     <div className="main">
       <div className="topbar">
-        <button className="ws-btn" onClick={pickWorkspace} title="Working folder">
-          <FolderOpen size={14} style={{ flex: "none" }} />
-          <span>{config?.workspace ?? "Choose working folder…"}</span>
+        <button className="btn ghost sm icon" onClick={() => togglePanel("sessions")} title={`${panels.sessions ? "Hide" : "Show"} sessions (⌘B)`}>
+          {panels.sessions ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
         </button>
-        <div className="grow muted" style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{turns.length ? title : ""}</div>
+        <button className="ws-btn" onClick={pickWorkspace} title={config?.workspace ? `Working folder: ${config.workspace}` : "Choose working folder"}>
+          <FolderOpen size={14} style={{ flex: "none" }} />
+          <span>{config?.workspace ? config.workspace.split("/").filter(Boolean).pop() : "Choose working folder…"}</span>
+        </button>
+        <div className="grow muted" style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{turns.length ? cleanTitle(title) : ""}</div>
+        <GitChip />
         {config?.roles.main && <span className="chip"><Bot size={11} /> {config.roles.main}</span>}
+        <button className="btn ghost sm icon" onClick={() => togglePanel("inspector")} title={`${panels.inspector ? "Hide" : "Show"} inspector (⌘⇧B)`}>
+          {panels.inspector ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+        </button>
       </div>
+      <RepoPrompt />
       <div className="scroll" ref={scroller} onScroll={(e) => {
         const el = e.currentTarget;
         stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
@@ -328,7 +414,7 @@ export function Chat() {
           <div className="thread">
             {turns.map((t, i) => (
               <TurnView key={t.id + i} turn={t} index={i} last={i === turns.length - 1}
-                onEdit={(x) => { useStore.getState().setMode(x.mode); setPreset({ text: x.user, n: Date.now() }); }} />
+                onEdit={onEdit} />
             ))}
           </div>
         )}

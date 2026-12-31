@@ -5,6 +5,8 @@ use crate::config::home;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Skill {
@@ -235,4 +237,49 @@ pub fn create_skill(dir: &Path, name: &str, description: &str, instructions: &st
     let desc = description.replace('\n', " ");
     std::fs::write(&p, format!("---\nname: {}\ndescription: {}\n---\n\n{}\n", slug(name), desc, instructions.trim()))?;
     Ok(p)
+}
+
+// ───────────────────────────── cache ─────────────────────────────
+// Scanning ~/.claude (plugins included) takes about a second with hundreds of skills. Serve the last
+// scan instantly and refresh it in the background when it's older than the TTL.
+
+type Loaded = (Arc<Vec<Skill>>, Arc<Vec<AgentTemplate>>);
+struct Cache {
+    at: Instant,
+    workspace: Option<PathBuf>,
+    data: Loaded,
+    refreshing: bool,
+}
+static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+const TTL: Duration = Duration::from_secs(90);
+
+fn scan(workspace: Option<&Path>) -> Loaded {
+    (Arc::new(load_skills(workspace)), Arc::new(load_agent_templates(workspace)))
+}
+
+/// Skills and agent templates for a workspace, from cache when possible.
+pub fn cached(workspace: Option<&Path>) -> Loaded {
+    let ws = workspace.map(Path::to_path_buf);
+    {
+        let mut g = CACHE.lock().unwrap();
+        if let Some(c) = g.as_mut().filter(|c| c.workspace == ws) {
+            if c.at.elapsed() > TTL && !c.refreshing {
+                c.refreshing = true;
+                let ws2 = ws.clone();
+                std::thread::spawn(move || {
+                    let data = scan(ws2.as_deref());
+                    *CACHE.lock().unwrap() = Some(Cache { at: Instant::now(), workspace: ws2, data, refreshing: false });
+                });
+            }
+            return c.data.clone();
+        }
+    }
+    let data = scan(workspace);
+    *CACHE.lock().unwrap() = Some(Cache { at: Instant::now(), workspace: ws, data: data.clone(), refreshing: false });
+    data
+}
+
+/// Forget the cache after skills are created or deleted.
+pub fn invalidate() {
+    *CACHE.lock().unwrap() = None;
 }

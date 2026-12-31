@@ -158,7 +158,12 @@ pub fn project_memory(ws: &Path) -> String {
 
 /// One streamed chat call with live telemetry: announce the request (load + prompt reading happen
 /// before the first token, which on CPU can take minutes), forward tokens, then report timings.
-async fn stream(ctx: &Ctx, spec: &AgentSpec, messages: &[Message], tools: Option<&[Value]>, think: bool) -> Result<crate::ollama::ChatResult> {
+pub(crate) async fn stream(ctx: &Ctx, spec: &AgentSpec, messages: &[Message], tools: Option<&[Value]>, think: Option<Value>) -> Result<crate::ollama::ChatResult> {
+    stream_with(ctx, spec, messages, tools, think, ctx.options(None)).await
+}
+
+/// Like `stream`, with explicit Ollama options (e.g. a num_predict cap).
+pub(crate) async fn stream_with(ctx: &Ctx, spec: &AgentSpec, messages: &[Message], tools: Option<&[Value]>, think: Option<Value>, options: Value) -> Result<crate::ollama::ChatResult> {
     let chars: usize = messages.iter().map(|m| m.content.len() + m.tool_calls.len() * 80).sum::<usize>()
         + tools.map(|t| t.iter().map(|v| v.to_string().len()).sum()).unwrap_or(0);
     (ctx.emit)(Event::Request {
@@ -178,7 +183,7 @@ async fn stream(ctx: &Ctx, spec: &AgentSpec, messages: &[Message], tools: Option
                 tools,
                 format: None,
                 think,
-                options: ctx.options(None),
+                options,
                 keep_alive: &ctx.config.keep_alive,
             },
             &ctx.cancel,
@@ -204,7 +209,7 @@ async fn stream(ctx: &Ctx, spec: &AgentSpec, messages: &[Message], tools: Option
 /// raw stream. Used where a blocking call would leave the UI silent for minutes on CPU.
 pub async fn stream_json(ctx: &Ctx, agent_id: &str, model: &str, messages: &[Message], schema: Value, temperature: f32) -> Result<Value> {
     let caps = ctx.ollama.capabilities(model).await;
-    let think = ctx.config.show_thinking && caps.iter().any(|c| c == "thinking");
+    let think = ctx.config.think(model, &caps);
     let chars: usize = messages.iter().map(|m| m.content.len()).sum();
     (ctx.emit)(Event::Request {
         agent_id: agent_id.into(),
@@ -268,6 +273,7 @@ fn system_prompt(ctx: &Ctx, spec: &AgentSpec, names: &[String], native_tools: bo
         os = std::env::consts::OS,
         date = chrono::Local::now().format("%Y-%m-%d"),
     );
+    p.push_str(ctx.config.effort_hint());
     if names.iter().any(|n| n == "spawn_agent") {
         p.push_str("- For large tasks, split the work: design specialized sub-agents with spawn_agent (you write their role, instructions and a self-contained task). Give each one all the context it needs; they cannot see this conversation.\n");
     }
@@ -376,7 +382,7 @@ pub async fn warm(ctx: &Ctx, spec: &AgentSpec, history: Vec<Message>) -> Result<
     }
     let caps = ctx.ollama.capabilities(&spec.model).await;
     let native = caps.iter().any(|c| c == "tools");
-    let think = ctx.config.show_thinking && caps.iter().any(|c| c == "thinking");
+    let think = ctx.config.think(&spec.model, &caps);
     let names = tool_names(ctx, spec);
     let tool_specs = tools::specs(&names);
     let mut messages = vec![Message::system(system_prompt(ctx, spec, &names, native))];
@@ -410,7 +416,7 @@ async fn agent_loop(ctx: &Arc<Ctx>, spec: &AgentSpec, history: Vec<Message>) -> 
     }
     let caps = ctx.ollama.capabilities(&spec.model).await;
     let native = caps.iter().any(|c| c == "tools");
-    let think = ctx.config.show_thinking && caps.iter().any(|c| c == "thinking");
+    let think = ctx.config.think(&spec.model, &caps);
     let names = tool_names(ctx, spec);
     let tool_specs = tools::specs(&names);
 
@@ -422,17 +428,17 @@ async fn agent_loop(ctx: &Arc<Ctx>, spec: &AgentSpec, history: Vec<Message>) -> 
     }
     let budget = (ctx.config.num_ctx as usize).saturating_mul(3);
 
-    for step in 0..ctx.config.max_steps {
+    for step in 0..ctx.config.steps() {
         if ctx.cancelled() {
             bail!("cancelled");
         }
         compact(&mut messages, budget);
-        let final_round = step + 1 == ctx.config.max_steps;
+        let final_round = step + 1 == ctx.config.steps();
         if final_round {
             messages.push(Message::user("You've reached the step limit. Stop using tools and give your final answer/report now."));
         }
         let tools = if native && !final_round { Some(tool_specs.as_slice()) } else { None };
-        let res = stream(ctx, spec, &messages, tools, think).await?;
+        let res = stream(ctx, spec, &messages, tools, think.clone()).await?;
 
         let mut msg = res.message;
         if msg.tool_calls.is_empty() && !final_round && !names.is_empty() {
@@ -494,7 +500,7 @@ pub async fn complete(ctx: &Arc<Ctx>, spec: &AgentSpec, messages: Vec<Message>) 
         primary: spec.primary,
     });
     let caps = ctx.ollama.capabilities(&spec.model).await;
-    let think = ctx.config.show_thinking && caps.iter().any(|c| c == "thinking");
+    let think = ctx.config.think(&spec.model, &caps);
     let res = stream(ctx, spec, &messages, None, think).await;
     match res {
         Ok(r) => {
