@@ -25,6 +25,7 @@ export type Config = {
   claude_model: string;
   claude_budget_usd: number;
   claude_timeout_secs: number;
+  claude_route: "off" | "auto" | "always";
   git_autopilot: boolean;
   background: boolean;
   effort: Effort;

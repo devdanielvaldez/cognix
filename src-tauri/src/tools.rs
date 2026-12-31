@@ -466,7 +466,9 @@ async fn run(ctx: &Arc<Ctx>, agent: &AgentSpec, name: &str, a: &Value) -> anyhow
             ToolOut::ok("Saved to COGNIX.md")
         }
         "claude_code" => {
-            let r = crate::claude::run(&ctx.config, &ctx.workspace, s(a, "task"), claude_edits(ctx, a)).await?;
+            let (emit, turn_id) = (ctx.emit.clone(), ctx.turn_id.clone());
+            let progress = move |detail: String| emit(Event::Phase { turn_id: turn_id.clone(), phase: "claude".into(), detail: format!("Claude Code · {detail}") });
+            let r = crate::claude::run(&ctx.config, &ctx.workspace, s(a, "task"), claude_edits(ctx, a), &progress).await?;
             ToolOut { ok: r.ok, content: truncate_mid(&r.report, 30_000), diff: None }
         }
         other => ToolOut::err(format!("Unknown tool '{other}'. Available: {}", ALL.join(", "))),

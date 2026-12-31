@@ -45,6 +45,9 @@ pub struct Config {
     pub claude_model: String,
     pub claude_budget_usd: f32,
     pub claude_timeout_secs: u64,
+    /// "off" | "auto" | "always": which turns Claude Code plans for the local agents to build.
+    /// "auto" picks heavy turns only (see `routes_to_claude`). Needs `claude_code`.
+    pub claude_route: String,
     /// Run enabled git flows automatically in the workspace.
     pub git_autopilot: bool,
     /// Closing the window keeps Cognix running in the menu bar / system tray.
@@ -62,7 +65,7 @@ impl Default for Config {
             max_steps: 40,
             max_parallel: 1,
             max_depth: 2,
-            num_ctx: 16384,
+            num_ctx: 8192,
             temperature: 0.4,
             show_thinking: true,
             verify: true,
@@ -75,6 +78,7 @@ impl Default for Config {
             claude_model: String::new(),
             claude_budget_usd: 0.0,
             claude_timeout_secs: 1800,
+            claude_route: "auto".into(),
             git_autopilot: false,
             background: true,
             effort: "medium".into(),
@@ -108,19 +112,34 @@ impl Config {
     }
 
     /// The `think` value for a chat request. Thinking models reason by default, so turning it off
-    /// has to be explicit; gpt-oss takes a level instead of a boolean.
+    /// has to be explicit; gpt-oss takes a level instead of a boolean. Reasoning only runs at High
+    /// effort and above: on CPU it costs minutes per answer.
     pub fn think(&self, model: &str, caps: &[String]) -> Option<serde_json::Value> {
         if !caps.iter().any(|c| c == "thinking") {
             return None;
         }
         let rank = self.effort_rank();
-        if !self.show_thinking || rank == 0 {
+        if !self.show_thinking || rank <= 1 {
             return Some(serde_json::json!(false));
         }
         if model.contains("gpt-oss") {
-            return Some(serde_json::json!(if rank == 1 { "medium" } else { "high" }));
+            return Some(serde_json::json!(if rank == 2 { "medium" } else { "high" }));
         }
         Some(serde_json::json!(true))
+    }
+
+    /// Whether Claude Code should plan this turn (the local agents still do the work). Small local
+    /// models plan big changes poorly and slowly, so heavy turns (Swarm, high effort, long or
+    /// implementation-style requests) get a cloud plan. Turns with images stay local: they need the vision model.
+    pub fn routes_to_claude(&self, mode: &str, text: &str, has_images: bool) -> bool {
+        if !self.claude_code || has_images || mode == "council" {
+            return false;
+        }
+        match self.claude_route.as_str() {
+            "always" => true,
+            "auto" => mode == "swarm" || self.effort_rank() >= 2 || heavy_request(text),
+            _ => false,
+        }
     }
 
     /// A line for the system prompt describing how thorough to be.
@@ -217,5 +236,41 @@ pub fn auto_assign(models: &[(String, u64)]) -> Roles {
         reasoner,
         embed,
         vision,
+    }
+}
+
+/// Heuristic for requests that need real engineering work rather than a quick answer.
+fn heavy_request(text: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "implement", "refactor", "migra", "architect", "arquitect", "debug", "depura", "rewrite", "reescrib",
+        "build a", "build an", "crea una app", "crea un sistema", "new feature", "nueva funcionalidad",
+        "integra", "optimiz", "test suite", "pruebas para", "stack trace", "traceback", "panicked", "failed to",
+        "no compila", "doesn't compile", "does not compile", "arregla el bug", "fix the bug", "corrige el bug",
+    ];
+    let t = text.to_lowercase();
+    t.chars().count() > 600 || t.matches('\n').count() > 12 || KEYWORDS.iter().any(|k| t.contains(k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(route: &str) -> Config {
+        Config { claude_code: true, claude_route: route.into(), ..Config::default() }
+    }
+
+    #[test]
+    fn routes_heavy_turns_to_claude() {
+        let c = cfg("auto");
+        assert!(c.routes_to_claude("agent", "Implementa autenticación con JWT en el backend", false));
+        assert!(c.routes_to_claude("swarm", "hola", false));
+        assert!(c.routes_to_claude("agent", &"x".repeat(700), false));
+        assert!(!c.routes_to_claude("agent", "¿qué hace el archivo config.rs?", false));
+        assert!(!c.routes_to_claude("agent", "implementa esto", true), "images need the local vision model");
+        assert!(!c.routes_to_claude("council", "implementa esto", false));
+        assert!(Config { effort: "high".into(), ..cfg("auto") }.routes_to_claude("agent", "hola", false));
+        assert!(cfg("always").routes_to_claude("agent", "hola", false));
+        assert!(!cfg("off").routes_to_claude("swarm", "implementa esto", false));
+        assert!(!Config { claude_code: false, ..cfg("always") }.routes_to_claude("agent", "hola", false));
     }
 }

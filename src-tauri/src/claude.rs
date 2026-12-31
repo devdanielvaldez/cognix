@@ -110,11 +110,15 @@ pub async fn usage(cfg: &Config) -> Usage {
 
 pub struct Outcome {
     pub ok: bool,
+    /// Its final message alone.
+    pub answer: String,
+    /// The answer with the list of actions taken and a cost footer.
     pub report: String,
 }
 
 /// Run one headless Claude Code session in `ws` and return its final answer plus a log of what it did.
-pub async fn run(cfg: &Config, ws: &Path, task: &str, allow_edits: bool) -> anyhow::Result<Outcome> {
+/// `progress` gets a one-line description of each action as it happens.
+pub async fn run(cfg: &Config, ws: &Path, task: &str, allow_edits: bool, progress: &(dyn Fn(String) + Send + Sync)) -> anyhow::Result<Outcome> {
     let bin = binary(cfg).ok_or_else(|| anyhow::anyhow!("Claude Code CLI not found ('{}'). Install it or set its path in Settings.", cfg.claude_path))?;
     let mut cmd = tokio::process::Command::new(bin);
     cmd.arg("-p")
@@ -154,7 +158,11 @@ pub async fn run(cfg: &Config, ws: &Path, task: &str, allow_edits: bool) -> anyh
                 Some("assistant") => {
                     for c in v["message"]["content"].as_array().into_iter().flatten() {
                         match c["type"].as_str() {
-                            Some("tool_use") => actions.push(describe(&c["name"], &c["input"])),
+                            Some("tool_use") => {
+                                let a = describe(&c["name"], &c["input"]);
+                                progress(a.clone());
+                                actions.push(a);
+                            }
                             Some("text") => text = c["text"].as_str().unwrap_or("").to_string(),
                             _ => {}
                         }
@@ -177,7 +185,8 @@ pub async fn run(cfg: &Config, ws: &Path, task: &str, allow_edits: bool) -> anyh
         tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut err).await.ok();
         anyhow::bail!("Claude Code exited ({status}) without a result. {}", err.trim());
     };
-    let ok = !r["is_error"].as_bool().unwrap_or(false);
+    // A declined request is not a success: callers fall back to the local models.
+    let ok = !r["is_error"].as_bool().unwrap_or(false) && r["stop_reason"].as_str() != Some("refusal");
     let answer = r["result"].as_str().filter(|s| !s.is_empty()).unwrap_or(&text);
     let mut report = String::new();
     if !actions.is_empty() {
@@ -190,7 +199,7 @@ pub async fn run(cfg: &Config, ws: &Path, task: &str, allow_edits: bool) -> anyh
     report.push_str(answer);
     let cost = r["total_cost_usd"].as_f64().map(|c| format!(" · ${c:.3}")).unwrap_or_default();
     report.push_str(&format!("\n\n[claude code · {} turns · {:.0}s{cost}]", r["num_turns"].as_u64().unwrap_or(0), r["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0));
-    Ok(Outcome { ok, report })
+    Ok(Outcome { ok, answer: answer.to_string(), report })
 }
 
 fn describe(name: &Value, input: &Value) -> String {
@@ -220,7 +229,7 @@ mod tests {
     async fn claude_smoke() {
         let cfg = crate::config::Config::default();
         let ws = std::env::var("COGNIX_TEST_WS").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
-        let r = super::run(&cfg, &ws, "List the files in this directory and say in one sentence what the Python code does. Do not edit anything.", false).await.unwrap();
+        let r = super::run(&cfg, &ws, "List the files in this directory and say in one sentence what the Python code does. Do not edit anything.", false, &|_| {}).await.unwrap();
         println!("{}", r.report);
         assert!(r.ok);
     }

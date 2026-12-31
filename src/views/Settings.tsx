@@ -98,6 +98,15 @@ export function Settings() {
             </p>
             <div style={{ margin: "4px 0 16px" }}><ClaudeUsage /></div>
             <Toggle label="Allow escalation to Claude Code" hint="The local agent decides when to use it, e.g. after repeated failures." on={c.claude_code} set={(b) => up({ claude_code: b })} />
+            <div className="field">
+              <label className="label">Let Claude Code plan</label>
+              <select className="select" value={c.claude_route} disabled={!c.claude_code} onChange={(e) => up({ claude_route: e.target.value as Config["claude_route"] })}>
+                <option value="auto">Heavy tasks (Swarm, High effort or above, long or implementation requests)</option>
+                <option value="always">Every turn</option>
+                <option value="off">Never (local planning; Claude only when an agent escalates)</option>
+              </select>
+              <div className="dim" style={{ fontSize: 11.5, marginTop: 4 }}>Claude Code reads the repo (read-only) and writes a step-by-step plan; the local models build each step. A step that fails twice locally is handed to Claude Code. Turns with images and Council stay fully local.</div>
+            </div>
             <div className="field"><label className="label">CLI path</label><input className="input mono" value={c.claude_path} onChange={(e) => up({ claude_path: e.target.value })} /></div>
             <div className="row">
               <div className="field grow"><label className="label">Model (optional)</label><input className="input mono" placeholder="default" value={c.claude_model} onChange={(e) => up({ claude_model: e.target.value })} /></div>

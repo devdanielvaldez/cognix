@@ -146,8 +146,13 @@ async fn run_turn(st: Arc<AppState>, session_id: String, text: String, mode: Str
         if !attachments.is_empty() {
             content.push_str(&digest::attachments(&ctx, &attachments, &text, &turn_id).await?);
         }
+        // Heavy turns: Claude Code plans, the local agents build (see `Config::routes_to_claude`).
+        let claude_plan = cfg.routes_to_claude(&mode, &text, !images.is_empty());
         match mode.as_str() {
-            "swarm" => orchestrator::swarm(ctx.clone(), content.clone(), history.clone())
+            "swarm" | "agent" if claude_plan => orchestrator::swarm(ctx.clone(), content.clone(), history.clone(), true)
+                .await
+                .map(|t| [history.clone(), vec![Message::user(text.clone()), Message::assistant(t)]].concat()),
+            "swarm" => orchestrator::swarm(ctx.clone(), content.clone(), history.clone(), false)
                 .await
                 .map(|t| [history.clone(), vec![Message::user(text.clone()), Message::assistant(t)]].concat()),
             "council" => orchestrator::council(ctx.clone(), content.clone(), history.clone())
@@ -1139,9 +1144,11 @@ mod tests {
         assert_eq!(c.steps(), 20);
         assert_eq!(c.verify_rounds(), 0);
         c.effort = "medium".into();
+        assert_eq!(c.think("qwen3:8b", &caps), Some(serde_json::json!(false)));
+        assert_eq!(c.think("llama3.1:8b", &["completion".to_string()]), None);
+        c.effort = "high".into();
         assert_eq!(c.think("qwen3:8b", &caps), Some(serde_json::json!(true)));
         assert_eq!(c.think("gpt-oss:20b", &caps), Some(serde_json::json!("medium")));
-        assert_eq!(c.think("llama3.1:8b", &["completion".to_string()]), None);
         c.effort = "max".into();
         assert_eq!(c.think("gpt-oss:20b", &caps), Some(serde_json::json!("high")));
         assert_eq!((c.steps(), c.verify_rounds()), (100, 3));
