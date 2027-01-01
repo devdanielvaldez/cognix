@@ -1,7 +1,7 @@
 import { Activity, CheckCircle2, Circle, CircleDot, Gauge, Network } from "lucide-react";
 import { fmtSecs, roleHue } from "../api";
 import { Agent, Turn, useStore } from "../store";
-import { OllamaStream } from "./Live";
+import { OllamaStream, useEngine } from "./Live";
 import { ClaudeUsage } from "./ClaudeUsage";
 
 /** Live graph of every agent in the current turn, laid out as a tree. */
@@ -47,6 +47,7 @@ function Constellation({ turn }: { turn: Turn }) {
 export function Inspector() {
   const turns = useStore((s) => s.turns);
   const claudeOn = useStore((s) => !!s.config?.claude_code);
+  const engine = useEngine();
   const turn = turns[turns.length - 1];
   const agents = turn ? Object.values(turn.agents) : [];
   const out = agents.reduce((n, a) => n + (a.stats?.out ?? 0), 0);
@@ -65,7 +66,7 @@ export function Inspector() {
       </div>
 
       <div>
-        <div className="section-title"><Activity size={11} /> Ollama stream</div>
+        <div className="section-title"><Activity size={11} /> {engine.name} stream</div>
         <OllamaStream turn={turn} />
       </div>
 

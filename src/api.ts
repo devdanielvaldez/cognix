@@ -7,6 +7,9 @@ export type Roles = {
 
 export type Config = {
   ollama_url: string;
+  engine: "ollama" | "llamacpp";
+  llamacpp_path: string;
+  llamacpp_port: number;
   roles: Roles;
   permission_mode: "ask" | "auto" | "plan";
   max_steps: number;
@@ -135,8 +138,9 @@ export type PlanStep = {
 };
 
 export const api = {
-  send: (sessionId: string, text: string, mode: Mode, images: string[], attachments: string[] = []) =>
-    invoke<void>("send_message", { sessionId, text, mode, images, attachments }),
+  /** kind: "continue" picks up a stopped turn where it left off; "retry" discards its partial work first. */
+  send: (sessionId: string, text: string, mode: Mode, images: string[], attachments: string[] = [], kind: "new" | "continue" | "retry" = "new") =>
+    invoke<void>("send_message", { sessionId, text, mode, images, attachments, kind }),
   inspectFiles: (paths: string[]) => invoke<DocInfo[]>("inspect_files", { paths }),
   uploadFile: (name: string, data: string) => invoke<DocInfo>("upload_file", { name, data }),
   warmUp: (sessionId: string) => invoke<void>("warm_up", { sessionId }),
@@ -155,8 +159,10 @@ export const api = {
   getConfig: () => invoke<Config>("get_config"),
   saveConfig: (config: Config) => invoke<Config>("save_config", { config }),
   setWorkspace: (path: string) => invoke<Config>("set_workspace", { path }),
+  createProject: (parent: string, name: string, gitInit: boolean) => invoke<Config>("create_project", { parent, name, gitInit }),
   status: () => invoke<Status>("ollama_status"),
   claudeStatus: () => invoke<string | null>("claude_status"),
+  gpuEngineStatus: (path: string) => invoke<{ binary: string | null; device: string | null }>("gpu_engine_status", { path }),
   claudeUsage: () => invoke<ClaudeUsage>("claude_usage"),
   autostartGet: () => invoke<boolean>("autostart_get"),
   autostartSet: (enabled: boolean) => invoke<boolean>("autostart_set", { enabled }),

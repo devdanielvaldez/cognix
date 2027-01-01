@@ -62,6 +62,11 @@ pub struct Ctx {
     pub turn_id: String,
     /// Original contents of files touched this turn (None = file did not exist), for undo.
     pub turn_files: Mutex<Vec<(PathBuf, Option<String>)>>,
+    /// The primary agent's conversation after its last finished step, kept so a stopped turn can
+    /// be continued where it left off.
+    pub partial: Mutex<Vec<Message>>,
+    /// A Swarm's plan and the results of its finished steps, for the same purpose.
+    pub swarm: Mutex<Option<(crate::orchestrator::Plan, HashMap<String, String>)>>,
 }
 
 impl Ctx {
@@ -313,13 +318,25 @@ fn system_prompt(ctx: &Ctx, spec: &AgentSpec, names: &[String], native_tools: bo
     p
 }
 
-/// Recover tool calls that models print as text (`<tool_call>` tags or bare JSON blocks).
-pub fn parse_inline_calls(content: &str, strict_tags: bool) -> Vec<ToolCall> {
+/// Recover tool calls that models print as text (`<tool_call>` tags, fenced or bare JSON). Models
+/// with a native tool API still do this (qwen2.5-coder answers with a ```json call), so for them a
+/// JSON call counts only when it is essentially the whole reply, not an example inside prose.
+pub fn parse_inline_calls(content: &str, native: bool) -> Vec<ToolCall> {
     let tag = Regex::new(r"(?s)<tool_call>\s*(.*?)\s*</tool_call>").unwrap();
     let mut raw: Vec<String> = tag.captures_iter(content).map(|c| c[1].to_string()).collect();
-    if raw.is_empty() && !strict_tags {
+    if raw.is_empty() {
         let fence = Regex::new(r"(?s)```(?:json|tool_call|tool)?\s*(\{.*?\})\s*```").unwrap();
         raw = fence.captures_iter(content).map(|c| c[1].to_string()).collect();
+        let mut rest = fence.replace_all(content, "").into_owned();
+        if raw.is_empty() && content.contains("\"name\"") {
+            if let (Some(a), Some(b)) = (content.find('{'), content.rfind('}')) {
+                raw.push(content[a..=b].to_string());
+                rest = format!("{}{}", &content[..a], &content[b + 1..]);
+            }
+        }
+        if native && rest.trim().chars().count() > 300 {
+            return vec![];
+        }
     }
     raw.iter()
         .filter_map(|r| crate::ollama::parse_json_loose(r))
@@ -328,13 +345,19 @@ pub fn parse_inline_calls(content: &str, strict_tags: bool) -> Vec<ToolCall> {
             if !tools::ALL.contains(&name.as_str()) {
                 return None;
             }
-            let mut args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or(json!({}));
+            let mut args = v.get("arguments").or_else(|| v.get("parameters")).cloned()?;
             if let Some(s) = args.as_str() {
                 args = serde_json::from_str(s).unwrap_or(json!({}));
             }
             Some(ToolCall { function: FunctionCall { name, arguments: args } })
         })
         .collect()
+}
+
+/// A reply that shows code instead of applying it: a sizeable code block from an agent that could
+/// have written files but never did.
+fn shows_unapplied_code(content: &str) -> bool {
+    Regex::new(r"(?s)```[^\n]*\n(.*?)```").unwrap().captures_iter(content).any(|c| c[1].lines().count() >= 6)
 }
 
 /// Keep the conversation inside the context window by eliding old, bulky tool outputs.
@@ -427,10 +450,16 @@ async fn agent_loop(ctx: &Arc<Ctx>, spec: &AgentSpec, history: Vec<Message>) -> 
         m.content.push_str(&format!("\n\n<hints>\n{}</hints>", hints));
     }
     let budget = (ctx.config.num_ctx as usize).saturating_mul(3);
+    let can_write = names.iter().any(|n| n == "write_file" || n == "edit_file");
+    let mut wrote = false;
+    let mut nudged = false;
 
     for step in 0..ctx.config.steps() {
         if ctx.cancelled() {
             bail!("cancelled");
+        }
+        if spec.primary && spec.depth == 0 {
+            *ctx.partial.lock().unwrap() = messages[1..].to_vec();
         }
         compact(&mut messages, budget);
         let final_round = step + 1 == ctx.config.steps();
@@ -446,6 +475,16 @@ async fn agent_loop(ctx: &Arc<Ctx>, spec: &AgentSpec, history: Vec<Message>) -> 
         }
         msg.thinking = None; // don't feed reasoning back; it wastes context
         let calls = msg.tool_calls.clone();
+        // Small local models often paste the code into the reply and stop. Like Claude Code, the
+        // work belongs in the files: ask once for the changes to be applied with tools.
+        if calls.is_empty() && can_write && !wrote && !nudged && !final_round && shows_unapplied_code(&msg.content) {
+            nudged = true;
+            messages.push(msg);
+            messages.push(Message::user(
+                "You showed code but did not change any file. If the task needs files created or changed, do it now with write_file (new files, full content) or edit_file, then verify with bash. If no file changes are needed, give your final answer again.",
+            ));
+            continue;
+        }
         if calls.is_empty() {
             let text = msg.content.clone();
             messages.push(msg);
@@ -465,6 +504,7 @@ async fn agent_loop(ctx: &Arc<Ctx>, spec: &AgentSpec, history: Vec<Message>) -> 
             let name = call.function.name.clone();
             let args = call.function.arguments.clone();
             (ctx.emit)(Event::ToolCall { agent_id: spec.id.clone(), call_id: call_id.clone(), name: name.clone(), args: args.clone() });
+            wrote |= tools::MUTATING.contains(&name.as_str());
             let out = if names.contains(&name) {
                 tools::execute(ctx, spec, &name, &args).await
             } else {

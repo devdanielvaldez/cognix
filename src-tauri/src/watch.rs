@@ -228,7 +228,7 @@ impl Check<'_> {
                 let summary = if self.cfg.document {
                     let patch = git::git(ws, &["diff", "--no-color", "HEAD...@{u}"]).await.unwrap_or_default();
                     let list_txt = commits.iter().map(|c| format!("- {} ({})", c.subject, c.author)).collect::<Vec<_>>().join("\n");
-                    summarize(&Ollama::new(&self.config.ollama_url), self.config, &list_txt, &stat, &crate::agent::clip(&patch, 9000))
+                    summarize(&Ollama::for_config(self.config), self.config, &list_txt, &stat, &crate::agent::clip(&patch, 9000))
                         .await
                         .unwrap_or_else(|e| format!("_AI summary unavailable: {e}_"))
                 } else {

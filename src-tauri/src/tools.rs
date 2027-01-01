@@ -153,7 +153,7 @@ fn ceil(s: &str, mut i: usize) -> usize {
     i
 }
 
-fn diff(path: &str, before: &str, after: &str) -> String {
+pub(crate) fn diff(path: &str, before: &str, after: &str) -> String {
     similar::TextDiff::from_lines(before, after)
         .unified_diff()
         .context_radius(3)
@@ -166,7 +166,7 @@ pub fn dangerous(cmd: &str) -> bool {
     re.is_match(cmd)
 }
 
-async fn approve(ctx: &Arc<Ctx>, agent: &AgentSpec, name: &str, args: &Value) -> bool {
+pub(crate) async fn approve(ctx: &Arc<Ctx>, agent: &AgentSpec, name: &str, args: &Value) -> bool {
     let mode = ctx.config.permission_mode.as_str();
     if mode == "plan" {
         return false;

@@ -3,7 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowUp, Bot, Copy, Pencil, RefreshCw, FolderOpen, GraduationCap, Network, Paperclip, RotateCcw, Scale,
   ShieldCheck, ShieldAlert, Eye, Square, Users, Workflow, Zap, AlertTriangle,
-  PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Gauge, Check,
+  PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Gauge, Check, Play,
 } from "lucide-react";
 import { api, cleanTitle, Effort, Mode } from "../api";
 import { Turn, useStore } from "../store";
@@ -96,11 +96,12 @@ function Hero({ onPick }: { onPick: (t: string, m: Mode) => void }) {
   const config = useStore((s) => s.config);
   const setView = useStore((s) => s.setView);
   const noModel = !config?.roles.main;
+  const engine = config?.engine === "llamacpp" ? "llama.cpp on your GPU" : "Ollama";
   return (
     <div className="hero">
       <div className="hero-mark">cognix · local</div>
       <h1>What are we working on?</h1>
-      <p>Everything runs on your machine with Ollama. Pick a working folder and describe the task; the agent reads, edits, runs and verifies.</p>
+      <p>Everything runs on your machine with {engine}. Pick a working folder and describe the task; the agent reads, edits, runs and verifies.</p>
       {(!status?.online || noModel) && (
         <div className="banner" style={{ textAlign: "left" }}>
           <AlertTriangle size={16} color="var(--warn)" />
@@ -130,6 +131,7 @@ const TurnView = memo(function TurnView({ turn, index, last, onEdit }: { turn: T
   const notify = useStore((s) => s.notify);
   const running = useStore((s) => s.running);
   const retry = useStore((s) => s.retry);
+  const resume = useStore((s) => s.resume);
   const failed = turn.status === "err";
   const primary = Object.values(turn.agents).find((a) => a.primary);
   const finalText = primary?.items.filter((i) => i.k === "text").map((i: any) => i.text).join("\n") ?? "";
@@ -169,7 +171,8 @@ const TurnView = memo(function TurnView({ turn, index, last, onEdit }: { turn: T
       </div>
       {failed && (
         <div className="turn-actions pinned">
-          <button className="btn sm" disabled={running} onClick={() => retry(index)} title="Send this message again"><RefreshCw size={13} /> Retry</button>
+          {last && <button className="btn sm" disabled={running} onClick={resume} title="Pick up from where it stopped, keeping the work done so far"><Play size={13} /> Continue</button>}
+          <button className={`btn ${last ? "ghost " : ""}sm`} disabled={running} onClick={() => retry(index)} title="Start this message over"><RefreshCw size={13} /> Retry</button>
           <button className="btn ghost sm" disabled={running} onClick={() => onEdit(turn)} title="Edit and resend"><Pencil size={13} /> Edit</button>
           {last && <UndoButton />}
         </div>

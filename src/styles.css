@@ -506,6 +506,17 @@ kbd { font: 10px/1 var(--mono); padding: 1px 4px; border-radius: 3px; border: 1p
 .overlay { position: fixed; inset: 0; z-index: 100; background: rgba(10, 9, 8, 0.72); display: grid; place-items: center; }
 .modal { width: min(580px, 92vw); max-height: 80vh; overflow: auto; background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: var(--r); padding: 18px; }
 .modal pre { background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 10px; font: 11.5px/1.55 var(--mono); white-space: pre-wrap; word-break: break-all; max-height: 300px; overflow: auto; user-select: text; }
+.folder-choices { display: flex; flex-direction: column; gap: 6px; }
+.folder-choice { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 9px 11px; border-radius: var(--r-sm); border: 1px solid var(--line); background: var(--bg); color: var(--text); cursor: pointer; font: inherit; }
+.folder-choice:hover, .folder-choice:focus-visible { background: var(--hover); border-color: var(--line-strong); outline: none; }
+.folder-choice.on { border-color: var(--accent); }
+.folder-choice > svg { flex: none; color: var(--muted); }
+.folder-choice .grow { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.folder-choice .mono { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-form { display: flex; flex-direction: column; gap: 12px; }
+.project-form label { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
+.project-form label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
+.project-form .path { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 200; padding: 8px 14px; border-radius: var(--r); background: var(--surface-2); border: 1px solid var(--line-strong); display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
 .toast.err { border-color: rgba(226, 102, 76, 0.5); }
 

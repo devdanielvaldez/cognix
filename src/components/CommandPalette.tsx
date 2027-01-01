@@ -48,7 +48,7 @@ function Palette({ close }: { close: () => void }) {
     const cfg = st.config;
     const setPerm = (p: "ask" | "auto" | "plan") => async () => cfg && st.setConfig(await api.saveConfig({ ...cfg, permission_mode: p }));
     const out: Cmd[] = [
-      { id: "new", group: "Actions", label: "New session", hint: "⌘N", icon: Plus, run: st.newSession },
+      { id: "new", group: "Actions", label: "New session", hint: "⌘N", icon: Plus, run: st.askNewSession },
       { id: "folder", group: "Actions", label: "Choose working folder…", icon: FolderOpen, run: async () => {
         const dir = await open({ directory: true, title: "Choose working folder" });
         if (typeof dir === "string") st.setConfig(await api.setWorkspace(dir));

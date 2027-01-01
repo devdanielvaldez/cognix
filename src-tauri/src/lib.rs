@@ -13,6 +13,7 @@ mod ollama;
 mod orchestrator;
 mod rag;
 mod skills;
+mod llamacpp;
 mod tools;
 mod tray;
 
@@ -62,7 +63,7 @@ impl AppState {
         self.config.read().unwrap().clone()
     }
     fn ollama(&self) -> Ollama {
-        Ollama::new(&self.cfg().ollama_url)
+        Ollama::for_config(&self.cfg())
     }
     fn emitter(&self) -> Emitter {
         self.emit.get().cloned().unwrap_or_else(|| Arc::new(|_| {}))
@@ -85,7 +86,7 @@ fn make_ctx(st: &AppState, turn_id: &str, emit: Emitter, cancel: Arc<AtomicBool>
     let cfg = st.cfg();
     let ws = st.workspace();
     Arc::new(Ctx {
-        ollama: Ollama::new(&cfg.ollama_url),
+        ollama: Ollama::for_config(&cfg),
         emit,
         skills: skills::cached(Some(&ws)).0,
         templates: skills::cached(Some(&ws)).1,
@@ -96,7 +97,45 @@ fn make_ctx(st: &AppState, turn_id: &str, emit: Emitter, cancel: Arc<AtomicBool>
         approvals: st.approvals.clone(),
         turn_id: turn_id.into(),
         turn_files: Mutex::new(vec![]),
+        partial: Mutex::new(vec![]),
+        swarm: Mutex::new(None),
     })
+}
+
+/// What a stopped turn left behind, kept on disk so it can be continued (or retried) even after
+/// the app restarts. The partial work itself is already in the session history.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Resume {
+    /// History length before the stopped turn; a retry cuts the history back to it.
+    base_len: usize,
+    mode: String,
+    /// The Swarm goal as the agents saw it (with attachments and knowledge passages).
+    goal: String,
+    claude_plan: bool,
+    swarm: Option<(orchestrator::Plan, HashMap<String, String>)>,
+}
+
+fn resume_path(session_id: &str) -> PathBuf {
+    let d = home().join("resume");
+    let _ = std::fs::create_dir_all(&d);
+    d.join(format!("{session_id}.json"))
+}
+
+fn load_resume(session_id: &str) -> Option<Resume> {
+    serde_json::from_str(&std::fs::read_to_string(resume_path(session_id)).ok()?).ok()
+}
+
+fn clear_resume(session_id: &str) {
+    let _ = std::fs::remove_file(resume_path(session_id));
+}
+
+fn tidy(msgs: &mut [Message]) {
+    for m in msgs.iter_mut() {
+        m.images.clear();
+        if m.role == "tool" && m.content.len() > 4000 {
+            m.content = agent::clip(&m.content, 4000);
+        }
+    }
 }
 
 /// The root agent of an Agent-mode turn. Shared with warm_up so both send the same prompt prefix.
@@ -115,7 +154,9 @@ fn main_spec(id: &str, model: String, task: String) -> AgentSpec {
     }
 }
 
-async fn run_turn(st: Arc<AppState>, session_id: String, text: String, mode: String, images: Vec<String>, attachments: Vec<String>) {
+/// `kind`: "new", "continue" (pick up a stopped turn where it left off) or "retry" (discard the
+/// stopped turn's partial work and run it again).
+async fn run_turn(st: Arc<AppState>, session_id: String, text: String, mode: String, images: Vec<String>, attachments: Vec<String>, kind: String) {
     let cfg = st.cfg();
     let emit = st.emitter();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -140,19 +181,36 @@ async fn run_turn(st: Arc<AppState>, session_id: String, text: String, mode: Str
         }
     }
 
+    let resume = load_resume(&session_id);
+    clear_resume(&session_id);
+    if kind == "retry" {
+        if let Some(r) = &resume {
+            if let Some(h) = st.histories.lock().unwrap().get_mut(&session_id) {
+                h.truncate(r.base_len);
+            }
+        }
+    }
+    // A continued Swarm runs the steps that had not finished, toward its original goal.
+    let swarm_resume = resume.filter(|r| kind == "continue" && r.mode == mode && r.swarm.is_some());
     let history = st.histories.lock().unwrap().get(&session_id).cloned().unwrap_or_default();
+    let base_len = history.len();
+    let claude_plan = swarm_resume.as_ref().map_or_else(|| cfg.routes_to_claude(&mode, &text, !images.is_empty()), |r| r.claude_plan);
+    // The goal as the agents saw it (filled in below, once attachments are read), for a later resume.
+    let seen_goal = Mutex::new(swarm_resume.as_ref().map(|r| r.goal.clone()).unwrap_or_default());
     let work = async {
         // Attachments: small ones go in as-is; large ones are read completely, chunk by chunk.
         if !attachments.is_empty() {
             content.push_str(&digest::attachments(&ctx, &attachments, &text, &turn_id).await?);
         }
         // Heavy turns: Claude Code plans, the local agents build (see `Config::routes_to_claude`).
-        let claude_plan = cfg.routes_to_claude(&mode, &text, !images.is_empty());
+        let resumed = swarm_resume.and_then(|r| r.swarm);
+        let goal = if resumed.is_some() { seen_goal.lock().unwrap().clone() } else { content.clone() };
+        *seen_goal.lock().unwrap() = goal.clone();
         match mode.as_str() {
-            "swarm" | "agent" if claude_plan => orchestrator::swarm(ctx.clone(), content.clone(), history.clone(), true)
+            "swarm" | "agent" if claude_plan || resumed.is_some() => orchestrator::swarm(ctx.clone(), goal, history.clone(), claude_plan, resumed)
                 .await
                 .map(|t| [history.clone(), vec![Message::user(text.clone()), Message::assistant(t)]].concat()),
-            "swarm" => orchestrator::swarm(ctx.clone(), content.clone(), history.clone(), false)
+            "swarm" => orchestrator::swarm(ctx.clone(), goal, history.clone(), false, None)
                 .await
                 .map(|t| [history.clone(), vec![Message::user(text.clone()), Message::assistant(t)]].concat()),
             "council" => orchestrator::council(ctx.clone(), content.clone(), history.clone())
@@ -189,16 +247,26 @@ async fn run_turn(st: Arc<AppState>, session_id: String, text: String, mode: Str
     }
     let (ok, error) = match result {
         Ok(mut msgs) => {
-            for m in msgs.iter_mut() {
-                m.images.clear();
-                if m.role == "tool" && m.content.len() > 4000 {
-                    m.content = agent::clip(&m.content, 4000);
-                }
-            }
+            tidy(&mut msgs);
             st.histories.lock().unwrap().insert(session_id.clone(), msgs);
             (true, None)
         }
-        Err(e) => (false, Some(e.to_string())),
+        Err(e) => {
+            // Keep the request and the work done so far, so the next message can continue it.
+            let partial = std::mem::take(&mut *ctx.partial.lock().unwrap());
+            let swarm = ctx.swarm.lock().unwrap().take();
+            let mut msgs = if partial.len() > base_len { partial } else { [history.clone(), vec![Message::user(text.clone())]].concat() };
+            tidy(&mut msgs);
+            let why = if e.to_string() == "cancelled" { "stopped by the user".to_string() } else { format!("failed: {}", agent::clip(&e.to_string(), 300)) };
+            let note = swarm.as_ref().map(|(p, r)| orchestrator::progress_note(p, r)).unwrap_or_default();
+            msgs.push(Message::assistant(format!(
+                "[This turn was {why} before it finished. {note}If the user asks to continue, resume from here without redoing finished work.]"
+            )));
+            st.histories.lock().unwrap().insert(session_id.clone(), msgs);
+            let r = Resume { base_len, mode: mode.clone(), goal: seen_goal.lock().unwrap().clone(), claude_plan, swarm };
+            let _ = std::fs::write(resume_path(&session_id), serde_json::to_string(&r).unwrap_or_default());
+            (false, Some(e.to_string()))
+        }
     };
     emit(Event::TurnEnd { session_id, turn_id, ok, error });
     st.turn_running.store(false, Ordering::SeqCst);
@@ -215,7 +283,7 @@ async fn run_turn(st: Arc<AppState>, session_id: String, text: String, mode: Str
 async fn run_flows(st: Arc<AppState>, flows: Vec<gitflow::Flow>, reason: &'static str) {
     let _guard = st.git_lock.lock().await;
     let (cfg, ws, emit) = (st.cfg(), st.workspace(), st.emitter());
-    let ollama = Ollama::new(&cfg.ollama_url);
+    let ollama = Ollama::for_config(&cfg);
     for flow in &flows {
         let runner = gitflow::Runner {
             ws: &ws,
@@ -438,7 +506,7 @@ async fn git_init(state: S<'_>) -> R<()> {
 #[tauri::command]
 async fn git_commit_message(state: S<'_>) -> R<(String, String)> {
     let cfg = state.cfg();
-    let ollama = Ollama::new(&cfg.ollama_url);
+    let ollama = Ollama::for_config(&cfg);
     err(gitflow::GitAi { ollama: &ollama, config: &cfg }.commit_message(&state.workspace()).await)
 }
 
@@ -493,7 +561,7 @@ fn git_flow_presets() -> Vec<gitflow::Flow> {
 #[tauri::command]
 async fn git_draft_flow(state: S<'_>, description: String) -> R<gitflow::Flow> {
     let cfg = state.cfg();
-    let ollama = Ollama::new(&cfg.ollama_url);
+    let ollama = Ollama::for_config(&cfg);
     err(gitflow::GitAi { ollama: &ollama, config: &cfg }.draft_flow(&description).await)
 }
 
@@ -508,9 +576,9 @@ async fn git_run_flow(state: S<'_>, id: String) -> R<()> {
 }
 
 #[tauri::command]
-async fn send_message(state: S<'_>, session_id: String, text: String, mode: String, images: Option<Vec<String>>, attachments: Option<Vec<String>>) -> R<()> {
+async fn send_message(state: S<'_>, session_id: String, text: String, mode: String, images: Option<Vec<String>>, attachments: Option<Vec<String>>, kind: Option<String>) -> R<()> {
     let st = state.inner().clone();
-    tauri::async_runtime::spawn(run_turn(st, session_id, text, mode, images.unwrap_or_default(), attachments.unwrap_or_default()));
+    tauri::async_runtime::spawn(run_turn(st, session_id, text, mode, images.unwrap_or_default(), attachments.unwrap_or_default(), kind.unwrap_or_else(|| "new".into())));
     Ok(())
 }
 
@@ -618,12 +686,14 @@ fn load_session(state: S<'_>, id: String) -> R<Value> {
 #[tauri::command(async)]
 fn delete_session(state: S<'_>, id: String) {
     state.histories.lock().unwrap().remove(&id);
+    clear_resume(&id);
     let _ = std::fs::remove_file(sessions_dir().join(format!("{id}.json")));
 }
 
 #[tauri::command(async)]
 fn clear_session(state: S<'_>, id: String) {
     state.histories.lock().unwrap().remove(&id);
+    clear_resume(&id);
 }
 
 // ───────────────────────────── config & models ─────────────────────────────
@@ -642,6 +712,10 @@ fn save_config(app: tauri::AppHandle, state: S<'_>, config: Config) -> R<Config>
 
 fn store_config(state: S<'_>, config: Config) -> R<Config> {
     err(config.save())?;
+    let old = state.cfg();
+    if old.engine != config.engine || old.llamacpp_path != config.llamacpp_path || old.llamacpp_port != config.llamacpp_port {
+        llamacpp::shutdown();
+    }
     *state.config.write().unwrap() = config.clone();
     Ok(config)
 }
@@ -668,9 +742,34 @@ fn set_workspace(state: S<'_>, path: String) -> R<Config> {
     store_config(state, c)
 }
 
+/// New project: create `parent/name` (empty, or reuse an existing empty folder), optionally start a
+/// git repository in it, and make it the working folder.
+#[tauri::command]
+async fn create_project(state: S<'_>, parent: String, name: String, git_init: bool) -> R<Config> {
+    let name = name.trim();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err("Use a folder name without slashes.".into());
+    }
+    let dir = PathBuf::from(parent.trim()).join(name);
+    if dir.exists() && std::fs::read_dir(&dir).map_or(true, |mut d| d.next().is_some()) {
+        return Err(format!("{} already exists and is not empty.", dir.display()));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if git_init {
+        err(git::init(&dir).await)?;
+    }
+    set_workspace(state, dir.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 async fn claude_usage(state: S<'_>) -> R<claude::Usage> {
     Ok(claude::usage(&state.cfg()).await)
+}
+
+/// The llama.cpp binary and the GPU it would use, for Settings.
+#[tauri::command]
+async fn gpu_engine_status(path: String) -> R<Value> {
+    Ok(llamacpp::status(&path).await)
 }
 
 #[tauri::command]
@@ -928,7 +1027,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             send_message, inspect_files, upload_file, warm_up, cancel_turn, respond_approval, undo_last_turn, undo_depth,
             list_sessions, save_session, load_session, delete_session, clear_session,
-            get_config, save_config, set_workspace, ollama_status, claude_status, claude_usage, model_capabilities, auto_assign_roles,
+            get_config, save_config, set_workspace, create_project, ollama_status, gpu_engine_status, claude_status, claude_usage, model_capabilities, auto_assign_roles,
             model_catalog, pull_model, delete_model,
             list_skills, list_agent_templates, read_text, create_skill, delete_skill, draft_skill,
             rag_list, rag_index, rag_search, rag_delete,
@@ -944,6 +1043,9 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
                 tray::show_window(app);
+            }
+            if let tauri::RunEvent::Exit = event {
+                llamacpp::shutdown();
             }
             let _ = (app, event);
         });
@@ -1048,7 +1150,7 @@ pub async fn headless(prompt: String, mode: String, workspace: PathBuf, permissi
     }
     cfg.workspace = Some(workspace.to_string_lossy().into());
     if cfg.roles.main.is_empty() {
-        if let Ok(tags) = Ollama::new(&cfg.ollama_url).tags().await {
+        if let Ok(tags) = Ollama::for_config(&cfg).tags().await {
             let list: Vec<(String, u64)> = tags
                 .as_array()
                 .into_iter()
@@ -1072,7 +1174,8 @@ pub async fn headless(prompt: String, mode: String, workspace: PathBuf, permissi
         }
         cli_print(&approvals, &last, e)
     }));
-    run_turn(st, "cli".into(), prompt, mode, vec![], vec![]).await;
+    run_turn(st, "cli".into(), prompt, mode, vec![], vec![], "new".into()).await;
+    llamacpp::shutdown();
     if ok.load(Ordering::Relaxed) { 0 } else { 1 }
 }
 
@@ -1146,6 +1249,8 @@ mod tests {
         c.effort = "medium".into();
         assert_eq!(c.think("qwen3:8b", &caps), Some(serde_json::json!(false)));
         assert_eq!(c.think("llama3.1:8b", &["completion".to_string()]), None);
+        let forced = vec!["thinking".to_string(), "always_thinks".to_string()];
+        assert_eq!(c.think("qwen3:4b", &forced), Some(serde_json::json!(true)));
         c.effort = "high".into();
         assert_eq!(c.think("qwen3:8b", &caps), Some(serde_json::json!(true)));
         assert_eq!(c.think("gpt-oss:20b", &caps), Some(serde_json::json!("medium")));
@@ -1253,7 +1358,7 @@ mod tests {
         let step = |k: &str| gitflow::Step { kind: k.into(), ai: false, ..Default::default() };
         let mut flow = gitflow::Flow { name: "t".into(), steps: vec![step("stage"), step("commit")], ..Default::default() };
         let (cfg, emit): (Config, Emitter) = (Config::default(), Arc::new(|_| {}));
-        let ollama = Ollama::new(&cfg.ollama_url);
+        let ollama = Ollama::for_config(&cfg);
         let run = |flow: &gitflow::Flow| {
             let (ws, ollama, cfg, emit, flow) = (ws.clone(), ollama.clone(), cfg.clone(), emit.clone(), flow.clone());
             async move {
@@ -1307,7 +1412,7 @@ mod tests {
         agent::warm(&ctx, &spec, vec![]).await.unwrap();
         println!("warm-up: {:.1}s", t.elapsed().as_secs_f64());
         let t = std::time::Instant::now();
-        run_turn(st.clone(), "warm-test".into(), "hola".into(), "agent".into(), vec![], vec![]).await;
+        run_turn(st.clone(), "warm-test".into(), "hola".into(), "agent".into(), vec![], vec![], "new".into()).await;
         println!("turn: {:.1}s · (prompt tok, prompt s, load s) = {:?}", t.elapsed().as_secs_f64(), stats.lock().unwrap());
     }
 
@@ -1317,11 +1422,16 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].function.name, "read_file");
         assert_eq!(c[0].function.arguments["path"], "a.rs");
-        // Fenced JSON only counts for non-native models, and unknown tools are ignored.
+        // A fenced or bare JSON call counts, even from native models (qwen2.5-coder answers this way).
         let fenced = "```json\n{\"name\": \"bash\", \"arguments\": \"{\\\"command\\\": \\\"ls\\\"}\"}\n```";
-        assert_eq!(agent::parse_inline_calls(fenced, true).len(), 0);
-        let c = agent::parse_inline_calls(fenced, false);
-        assert_eq!(c[0].function.arguments["command"], "ls");
+        assert_eq!(agent::parse_inline_calls(fenced, true)[0].function.arguments["command"], "ls");
+        assert_eq!(agent::parse_inline_calls(fenced, false)[0].function.arguments["command"], "ls");
+        let bare = "I'll create it.\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.rs\", \"content\": \"fn main() {}\"}}";
+        assert_eq!(agent::parse_inline_calls(bare, true)[0].function.arguments["path"], "a.rs");
+        // For native models, a JSON example inside a long explanation is not a call.
+        let prose = format!("{}\n{fenced}", "An example of how the tool is called. ".repeat(10));
+        assert!(agent::parse_inline_calls(&prose, true).is_empty());
+        assert_eq!(agent::parse_inline_calls(&prose, false).len(), 1);
         assert!(agent::parse_inline_calls("<tool_call>{\"name\":\"nope\"}</tool_call>", true).is_empty());
     }
 

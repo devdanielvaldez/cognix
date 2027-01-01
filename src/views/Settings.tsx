@@ -32,6 +32,8 @@ export function Settings() {
   useEffect(() => { api.autostartGet().then(setAutostart).catch(() => {}); }, []);
   useEffect(() => setC(config), [config]);
   useEffect(() => { api.claudeStatus().then(setClaude).catch(() => setClaude(null)); }, [config?.claude_path]);
+  const [gpu, setGpu] = useState<{ binary: string | null; device: string | null } | undefined>(undefined);
+  useEffect(() => { api.gpuEngineStatus(config?.llamacpp_path ?? "").then(setGpu).catch(() => setGpu({ binary: null, device: null })); }, [config?.llamacpp_path]);
   if (!c) return null;
   const up = (p: Partial<Config>) => setC({ ...c, ...p });
   const models = (status?.models ?? []).map((m) => m.name).filter((n) => !/embed|bge/.test(n));
@@ -52,6 +54,28 @@ export function Settings() {
             <Num label="Temperature" hint="0.2–0.5 for code; higher for ideas." value={c.temperature} onChange={(n) => up({ temperature: n })} step={0.1} />
             <div className="field"><label className="label">keep_alive</label><input className="input mono" value={c.keep_alive} onChange={(e) => up({ keep_alive: e.target.value })} /><div className="dim" style={{ fontSize: 11.5, marginTop: 4 }}>How long a model stays loaded after use.</div></div>
             <Toggle label="Show reasoning" hint="Enables thinking mode on models that support it." on={c.show_thinking} set={(b) => up({ show_thinking: b })} />
+          </div>
+
+          <div className="card">
+            <div className="row" style={{ marginBottom: 6 }}>
+              <h3 className="grow" style={{ margin: 0 }}>Engine</h3>
+              <span className={`chip ${gpu?.device ? "green" : "rose"}`}>{gpu === undefined ? "checking…" : gpu.device ?? (gpu.binary ? "no GPU found" : "llama-server not found")}</span>
+            </div>
+            <p className="muted" style={{ fontSize: 12.5, marginTop: 0 }}>
+              Both engines run on this Mac. <b>GPU (llama.cpp)</b> runs chat on the graphics card through a local <code className="mono">llama-server</code> (Vulkan) that Cognix starts and stops, using the models Ollama downloaded. Ollama still handles downloads, embeddings and images.
+            </p>
+            <div className="field">
+              <label className="label">Run chat on</label>
+              <select className="select" value={c.engine} onChange={(e) => up({ engine: e.target.value as Config["engine"] })}>
+                <option value="ollama">Ollama</option>
+                <option value="llamacpp">GPU (llama.cpp)</option>
+              </select>
+            </div>
+            <div className="row">
+              <div className="field grow"><label className="label">llama-server path</label><input className="input mono" placeholder={gpu?.binary ?? "auto"} value={c.llamacpp_path} onChange={(e) => up({ llamacpp_path: e.target.value })} /></div>
+              <div className="field" style={{ width: 110 }}><label className="label">Port</label><input className="input" type="number" value={c.llamacpp_port} onChange={(e) => up({ llamacpp_port: Math.max(1024, +e.target.value) })} /></div>
+            </div>
+            <div className="dim" style={{ fontSize: 11.5 }}>One model is kept on the GPU at a time; switching models reloads it. Models must fit in video memory (about 4B parameters for 4 GB). Log: <code className="mono">~/.cognix/llama-server.log</code></div>
           </div>
 
           <div className="card">

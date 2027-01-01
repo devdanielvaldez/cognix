@@ -94,7 +94,8 @@ function Thinking({ text, live }: { text: string; live: boolean }) {
         <span className="dim">· {Math.round(text.length / 4)} tokens</span>
         <span className="think-toggle">{open ? "hide" : "show"}</span>
       </button>
-      {open && <div className="think-body selectable" ref={body}><Markdown text={text} live={live} /></div>}
+      {/* Re-parsing Markdown on every token gets slower as reasoning grows; plain text until it ends. */}
+      {open && <div className="think-body selectable" ref={body}>{live ? <div className="md caret" style={{ whiteSpace: "pre-wrap" }}>{text}</div> : <Markdown text={text} />}</div>}
     </div>
   );
 }

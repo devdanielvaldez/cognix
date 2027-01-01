@@ -94,6 +94,8 @@ pub struct Ollama {
     pub base: String,
     http: reqwest::Client,
     caps: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// When set, chat runs on the local llama.cpp GPU engine instead (see `llamacpp`).
+    gpu: Option<crate::llamacpp::Settings>,
 }
 
 impl Ollama {
@@ -105,7 +107,36 @@ impl Ollama {
                 .build()
                 .expect("http client"),
             caps: Default::default(),
+            gpu: None,
         }
+    }
+
+    /// The client for the configured engine: Ollama alone, or chat on the llama.cpp GPU engine.
+    pub fn for_config(cfg: &crate::config::Config) -> Self {
+        let mut o = Self::new(&cfg.ollama_url);
+        if cfg.engine == "llamacpp" {
+            o.gpu = Some(crate::llamacpp::Settings { path: cfg.llamacpp_path.clone(), port: cfg.llamacpp_port, num_ctx: cfg.num_ctx });
+        }
+        o
+    }
+
+    /// The GGUF file behind an Ollama model (its Modelfile's `FROM` blob).
+    pub async fn gguf_path(&self, model: &str) -> Result<std::path::PathBuf> {
+        let r = self.http.post(self.url("/api/show")).json(&json!({ "model": model })).send().await?;
+        let v: Value = Self::check(r).await?.json().await?;
+        v["modelfile"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .filter_map(|l| l.strip_prefix("FROM "))
+            .map(|p| std::path::PathBuf::from(p.trim()))
+            .find(|p| p.is_file())
+            .ok_or_else(|| anyhow!("no local GGUF file found for {model}"))
+    }
+
+    /// The GPU engine for this request, unless it carries images (those need Ollama's vision support).
+    fn gpu_for(&self, messages: &[Message]) -> Option<&crate::llamacpp::Settings> {
+        self.gpu.as_ref().filter(|_| messages.iter().all(|m| m.images.is_empty()))
     }
 
     fn url(&self, p: &str) -> String {
@@ -142,11 +173,15 @@ impl Ollama {
 
     /// Whether the model is already in memory (otherwise the next request starts with a load).
     pub async fn is_loaded(&self, model: &str) -> bool {
+        if self.gpu.is_some() {
+            return crate::llamacpp::is_loaded(model).await;
+        }
         let ps = self.ps().await.unwrap_or_default();
         ps.as_array().into_iter().flatten().any(|m| m["name"].as_str() == Some(model) || m["model"].as_str() == Some(model))
     }
 
     /// Capabilities reported by `/api/show` ("completion", "tools", "thinking", "vision", "embedding"). Cached.
+    /// Adds "always_thinks" for thinking-only models whose template opens `<think>` itself.
     pub async fn capabilities(&self, model: &str) -> Vec<String> {
         if let Some(c) = self.caps.lock().unwrap().get(model) {
             return c.clone();
@@ -154,12 +189,14 @@ impl Ollama {
         let caps: Vec<String> = async {
             let r = self.http.post(self.url("/api/show")).json(&json!({ "model": model })).send().await?;
             let v: Value = Self::check(r).await?.json().await?;
-            Ok::<_, anyhow::Error>(
-                v["capabilities"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                    .unwrap_or_default(),
-            )
+            let mut caps: Vec<String> = v["capabilities"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            if caps.iter().any(|c| c == "thinking") && forces_thinking(v["template"].as_str().unwrap_or("")) {
+                caps.push("always_thinks".into());
+            }
+            Ok::<_, anyhow::Error>(caps)
         }
         .await
         .unwrap_or_default();
@@ -173,11 +210,14 @@ impl Ollama {
         cancel: &AtomicBool,
         mut on: impl FnMut(Delta),
     ) -> Result<ChatResult> {
+        if let Some(g) = self.gpu_for(req.messages) {
+            return crate::llamacpp::chat_stream(g, self, req, cancel, on).await;
+        }
         let mut body = json!({
             "model": req.model,
             "messages": req.messages,
             "stream": true,
-            "options": req.options,
+            "options": with_threads(req.options),
             "keep_alive": req.keep_alive,
         });
         if let Some(t) = req.tools {
@@ -243,6 +283,11 @@ impl Ollama {
                 }
             }
         }
+        if thinking.is_empty() {
+            if let Some((t, c)) = split_think(&out.message.content) {
+                (thinking, out.message.content) = (t, c);
+            }
+        }
         if !thinking.is_empty() {
             out.message.thinking = Some(thinking);
         }
@@ -253,15 +298,24 @@ impl Ollama {
     pub async fn chat_json(&self, model: &str, messages: &[Message], schema: Value, options: Value) -> Result<Value> {
         let mut body = json!({
             "model": model, "messages": messages, "stream": false,
-            "format": schema, "options": options,
+            "format": schema, "options": with_threads(options),
         });
         // Thinking models reason by default; for short structured helpers that is minutes of hidden work on CPU.
-        if self.capabilities(model).await.iter().any(|c| c == "thinking") {
-            body["think"] = json!(false);
+        // Thinking-only models reason anyway; asking for it keeps the reasoning out of the JSON.
+        let caps = self.capabilities(model).await;
+        let think = caps.iter().any(|c| c == "thinking").then(|| json!(caps.iter().any(|c| c == "always_thinks")));
+        if let Some(t) = &think {
+            body["think"] = t.clone();
         }
-        let r = Self::check(self.http.post(self.url("/api/chat")).json(&body).send().await?).await?;
-        let v: Value = r.json().await?;
-        let content = v["message"]["content"].as_str().unwrap_or("");
+        let content = if let Some(g) = self.gpu_for(messages) {
+            let req = ChatRequest { model, messages, tools: None, format: Some(body["format"].clone()), think, options: body["options"].clone(), keep_alive: "" };
+            crate::llamacpp::chat_json(g, self, req).await?
+        } else {
+            let r = Self::check(self.http.post(self.url("/api/chat")).json(&body).send().await?).await?;
+            let v: Value = r.json().await?;
+            v["message"]["content"].as_str().unwrap_or("").to_string()
+        };
+        let content = content.as_str();
         parse_json_loose(content).ok_or_else(|| anyhow!("model did not return valid JSON: {content}"))
     }
 
@@ -323,4 +377,60 @@ pub fn parse_json_loose(s: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_str(&s[start..=end]).ok()
+}
+
+/// CPU threads for local inference: half the physical cores (hyper-threaded CPUs report twice as
+/// many), so a running model does not take the whole machine.
+pub fn balanced_threads() -> usize {
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    (logical / 4).clamp(2, 4)
+}
+
+/// Options with `num_thread` set unless the caller chose one. Every call uses the same value, since
+/// a different one makes Ollama reload the model.
+fn with_threads(mut options: Value) -> Value {
+    if let Some(o) = options.as_object_mut() {
+        o.entry("num_thread").or_insert(json!(balanced_threads()));
+    }
+    options
+}
+
+/// A template that opens `<think>` outside a `<think>…</think>` pair starts every answer in reasoning,
+/// so `think: false` cannot turn it off; it only stops Ollama from separating the reasoning.
+fn forces_thinking(template: &str) -> bool {
+    let re = regex::Regex::new(r"(?s)<think>.*?</think>").unwrap();
+    re.replace_all(template, "").contains("<think>")
+}
+
+/// Reasoning that leaked into the content (`…</think>answer`, with or without the opening tag).
+pub(crate) fn split_think(content: &str) -> Option<(String, String)> {
+    let (head, answer) = content.split_once("</think>")?;
+    let head = head.trim_start();
+    if head.contains("<think>") && !head.starts_with("<think>") {
+        return None;
+    }
+    Some((head.trim_start_matches("<think>").trim().to_string(), answer.trim_start().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_templates_that_force_thinking() {
+        let pair = "{{ if .Thinking }}<think>{{ .Thinking }}</think>{{ end }}";
+        let forced = format!("{pair}<|im_start|>assistant\n<think>\n{{{{ end }}}}");
+        let optional = format!("{pair}<|im_start|>assistant\n{{{{ if and $.IsThinkSet (not $.Think) -}}}}\n<think>\n\n</think>\n\n{{{{ end -}}}}");
+        assert!(forces_thinking(&forced));
+        assert!(!forces_thinking(&optional));
+        assert!(!forces_thinking("{{ .Prompt }}"));
+    }
+
+    #[test]
+    fn splits_leaked_reasoning() {
+        assert_eq!(split_think("Okay, the user said hola.\n</think>\n\n¡Hola!"), Some(("Okay, the user said hola.".into(), "¡Hola!".into())));
+        assert_eq!(split_think("<think>hmm</think>Hi"), Some(("hmm".into(), "Hi".into())));
+        assert_eq!(split_think("Use the <think> tag like <think>x</think>"), None);
+        assert_eq!(split_think("¡Hola!"), None);
+    }
 }

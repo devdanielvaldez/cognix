@@ -57,7 +57,7 @@ type State = {
   pulls: Record<string, { status: string; completed: number; total: number }>;
   rag: Record<string, { done: number; total: number; current: string; finished: boolean }>;
   forge: Record<string, { lines: string[]; finished: boolean; ok: boolean }>;
-  sessions: { id: string; title: string; updated: string }[];
+  sessions: { id: string; title: string; updated: string; workspace?: string }[];
   raw: RawChunk[];
   gitLog: GitEntry[];
   /** Bumped on every remote-watch event so views refresh. */
@@ -74,9 +74,14 @@ type State = {
   refreshStatus: () => Promise<void>;
   refreshSessions: () => Promise<void>;
   notify: (text: string, kind?: "ok" | "err") => void;
-  send: (text: string, images: string[], mode?: Mode, docs?: DocInfo[]) => Promise<void>;
+  send: (text: string, images: string[], mode?: Mode, docs?: DocInfo[], kind?: "new" | "continue" | "retry") => Promise<void>;
   retry: (index: number) => void;
+  /** Continue the latest, stopped turn from where it left off. */
+  resume: () => void;
   newSession: () => void;
+  /** Ask which folder the new session is for, then start it (see NewSessionDialog). */
+  askNewSession: () => void;
+  newSessionAsk: boolean;
   openSession: (id: string) => Promise<void>;
   handle: (e: HEvent) => void;
 };
@@ -131,6 +136,7 @@ export const useStore = create<State>((set, get) => ({
   turns: [],
   mode: "agent",
   running: false,
+  newSessionAsk: false,
   approvals: [],
   pulls: {},
   rag: {},
@@ -164,12 +170,20 @@ export const useStore = create<State>((set, get) => ({
     const { turns, running } = get();
     const t = turns[index];
     if (!t || running) return;
-    // A failed turn never reached the model's history, so drop it when it's the latest one and send it again.
-    if (index === turns.length - 1) set({ turns: turns.slice(0, -1) });
-    get().send(t.user, t.images, t.mode, t.docs as DocInfo[] | undefined);
+    // The latest turn's partial work is discarded by the backend ("retry"), so drop it here too and send it again.
+    const latest = index === turns.length - 1;
+    if (latest) set({ turns: turns.slice(0, -1) });
+    get().send(t.user, t.images, t.mode, t.docs as DocInfo[] | undefined, latest ? "retry" : "new");
   },
 
-  send: async (text, images, mode, docs = []) => {
+  resume: () => {
+    const { turns, running } = get();
+    const t = turns[turns.length - 1];
+    if (!t || running) return;
+    get().send("Continue where you left off.", [], t.mode, [], "continue");
+  },
+
+  send: async (text, images, mode, docs = [], kind = "new") => {
     const m = mode ?? get().mode;
     const turn: Turn = {
       id: "pending", user: text, images, mode: m, agents: {}, order: [],
@@ -187,7 +201,7 @@ export const useStore = create<State>((set, get) => ({
     }
     api.saveSession(sessionId, title, { turns: get().turns }).then(() => get().refreshSessions()).catch(() => {});
     try {
-      await api.send(get().sessionId, text, m, images, docs.filter((d) => d.kind !== "image" && !d.error).map((d) => d.path));
+      await api.send(get().sessionId, text, m, images, docs.filter((d) => d.kind !== "image" && !d.error).map((d) => d.path), kind);
     } catch (e) {
       get().handle({ type: "turn_end", session_id: get().sessionId, turn_id: "pending", ok: false, error: String(e) });
     }
@@ -195,7 +209,11 @@ export const useStore = create<State>((set, get) => ({
 
   newSession: () => {
     if (get().running) return;
-    set({ sessionId: newId(), turns: [], title: "New session", view: "chat" });
+    set({ sessionId: newId(), turns: [], title: "New session", view: "chat", newSessionAsk: false });
+  },
+
+  askNewSession: () => {
+    if (!get().running) set({ newSessionAsk: true });
   },
 
   openSession: async (id) => {

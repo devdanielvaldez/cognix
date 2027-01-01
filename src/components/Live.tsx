@@ -20,8 +20,14 @@ export function fmtDur(secs: number) {
 
 const LOAD_GUESS = 15; // seconds to load a mid-size model from disk on CPU
 
-/** One-line description of what Ollama is doing for an agent, with timing and an estimate. */
-export function describe(a: Agent, now: number, rate?: number): string | null {
+/** The engine chat runs on, as shown to the user. */
+export function useEngine() {
+  const gpu = useStore((s) => s.config?.engine === "llamacpp");
+  return { gpu, name: gpu ? "GPU (llama.cpp)" : "Ollama" };
+}
+
+/** One-line description of what the engine is doing for an agent, with timing and an estimate. */
+export function describe(a: Agent, now: number, rate: number | undefined, gpu: boolean): string | null {
   const l = a.live;
   if (!l) return null;
   const el = (now - l.since) / 1000;
@@ -29,9 +35,9 @@ export function describe(a: Agent, now: number, rate?: number): string | null {
   const left = (total: number) => (rate ? ` · about ${fmtDur(Math.max(total - el, 0))} left` : "");
   switch (l.stage) {
     case "loading":
-      return `Loading ${l.model} into memory, then reading ${est} · ${fmtDur(el)}${left(LOAD_GUESS + l.est / (rate ?? 1))}`;
+      return `Loading ${l.model} ${gpu ? "onto the GPU" : "into memory"}, then reading ${est} · ${fmtDur(el)}${left(LOAD_GUESS + l.est / (rate ?? 1))}`;
     case "prompt":
-      return `Reading ${est} · ${fmtDur(el)}${left(l.est / (rate ?? 1))}${rate ? "" : " · on CPU the first read can take minutes"}`;
+      return `Reading ${est} · ${fmtDur(el)}${left(l.est / (rate ?? 1))}${rate || gpu ? "" : " · on CPU the first read can take minutes"}`;
     case "thinking":
     case "writing":
     case "data": {
@@ -45,11 +51,12 @@ export function describe(a: Agent, now: number, rate?: number): string | null {
   }
 }
 
-/** Shown under an agent's output while it waits on Ollama, so a slow first token never looks frozen. */
+/** Shown under an agent's output while it waits on the engine, so a slow first token never looks frozen. */
 export function LiveStatus({ agent }: { agent: Agent }) {
   const rate = useStore((s) => (agent.live ? s.promptRate[agent.live.model] : undefined));
+  const { gpu } = useEngine();
   const now = useNow(!!agent.live);
-  const text = describe(agent, now, rate);
+  const text = describe(agent, now, rate, gpu);
   if (!text || agent.live?.stage === "thinking" || agent.live?.stage === "writing") return null;
   return (
     <div className="live-status">
@@ -59,8 +66,9 @@ export function LiveStatus({ agent }: { agent: Agent }) {
   );
 }
 
-/** Inspector panel: the raw token stream coming out of Ollama plus the current request's numbers. */
+/** Inspector panel: the raw token stream coming out of the engine plus the current request's numbers. */
 export function OllamaStream({ turn }: { turn?: Turn }) {
+  const engine = useEngine();
   const raw = useStore((s) => s.raw);
   const rates = useStore((s) => s.promptRate);
   const box = useRef<HTMLDivElement>(null);
@@ -78,7 +86,7 @@ export function OllamaStream({ turn }: { turn?: Turn }) {
     <div>
       <div className="kv stream-kv">
         <span>Now</span>
-        <span>{active ? describe(active, now, rates[active.live!.model]) : turn?.status === "run" ? "Waiting…" : "Idle"}</span>
+        <span>{active ? describe(active, now, rates[active.live!.model], engine.gpu) : turn?.status === "run" ? "Waiting…" : "Idle"}</span>
         {recent?.last && (
           <>
             <span>Last call</span>
@@ -92,7 +100,7 @@ export function OllamaStream({ turn }: { turn?: Turn }) {
         const el = e.currentTarget;
         stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
       }}>
-        {raw.length ? raw.map((c, i) => <span key={i} className={c.k}>{c.text}</span>) : <span className="info">The raw output from Ollama appears here.</span>}
+        {raw.length ? raw.map((c, i) => <span key={i} className={c.k}>{c.text}</span>) : <span className="info">The raw output from {engine.name} appears here.</span>}
       </div>
     </div>
   );

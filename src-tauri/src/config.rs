@@ -25,6 +25,12 @@ pub struct Roles {
 #[serde(default)]
 pub struct Config {
     pub ollama_url: String,
+    /// "ollama" | "llamacpp": where chat runs. llamacpp = a local llama.cpp server on the GPU
+    /// (Vulkan), started by Cognix with the models Ollama downloaded. Both stay on this machine.
+    pub engine: String,
+    /// llama-server binary; empty = look in the usual places.
+    pub llamacpp_path: String,
+    pub llamacpp_port: u16,
     pub roles: Roles,
     /// "ask" | "auto" | "plan"
     pub permission_mode: String,
@@ -60,6 +66,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             ollama_url: "http://127.0.0.1:11434".into(),
+            engine: "ollama".into(),
+            llamacpp_path: String::new(),
+            llamacpp_port: 8089,
             roles: Roles::default(),
             permission_mode: "ask".into(),
             max_steps: 40,
@@ -117,6 +126,10 @@ impl Config {
     pub fn think(&self, model: &str, caps: &[String]) -> Option<serde_json::Value> {
         if !caps.iter().any(|c| c == "thinking") {
             return None;
+        }
+        // Thinking-only models reason regardless; `false` would only leak the reasoning into the answer.
+        if caps.iter().any(|c| c == "always_thinks") {
+            return Some(serde_json::json!(true));
         }
         let rank = self.effort_rank();
         if !self.show_thinking || rank <= 1 {

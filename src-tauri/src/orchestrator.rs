@@ -2,7 +2,9 @@
 //! - Swarm: an Architect model designs a DAG of specialized agents, they run
 //!   (in parallel where dependencies allow), a Reviewer verifies, fixers repair,
 //!   and a Synthesizer writes the final answer. With `claude_plan`, Claude Code is the
-//!   Architect and takes over steps the local agents fail twice; everything else stays local.
+//!   Architect: it owns the code organization (it lays out the folders and skeleton files and
+//!   the local agents fill them in), reviews the real diff, and takes over steps the local agents
+//!   fail twice. A step counts as done only when its files changed and its check command passes.
 //! - Council: several models answer independently; a judge fuses the best answer.
 
 use crate::agent::{self, clip, AgentSpec, Ctx};
@@ -29,12 +31,21 @@ pub struct Step {
     pub task: String,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Files the step must change; a step that leaves them untouched did not do its work.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Shell command that exits 0 only when the step is done.
+    #[serde(default)]
+    pub check: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
     #[serde(default)]
     pub analysis: String,
+    /// The layout and conventions every agent follows (where code goes, naming, module boundaries).
+    #[serde(default)]
+    pub structure: String,
     pub steps: Vec<Step>,
 }
 
@@ -44,14 +55,17 @@ fn plan_schema() -> Value {
         "type": "object",
         "properties": {
             "analysis": s,
+            "structure": s,
             "steps": { "type": "array", "items": { "type": "object", "properties": {
                 "id": s, "title": s, "agent_name": s, "role": s,
                 "model_role": { "type": "string", "enum": ["coder", "reasoner", "fast", "main"] },
                 "instructions": s, "task": s,
-                "depends_on": { "type": "array", "items": s }
-            }, "required": ["id", "title", "agent_name", "role", "model_role", "instructions", "task", "depends_on"] } }
+                "depends_on": { "type": "array", "items": s },
+                "files": { "type": "array", "items": s },
+                "check": s
+            }, "required": ["id", "title", "agent_name", "role", "model_role", "instructions", "task", "depends_on", "files", "check"] } }
         },
-        "required": ["analysis", "steps"]
+        "required": ["analysis", "structure", "steps"]
     })
 }
 
@@ -112,11 +126,13 @@ fn phase(ctx: &Ctx, phase: &str, detail: &str) {
     (ctx.emit)(Event::Phase { turn_id: ctx.turn_id.clone(), phase: phase.into(), detail: detail.into() });
 }
 
-pub async fn swarm(ctx: Arc<Ctx>, goal: String, history: Vec<Message>, claude_plan: bool) -> Result<String> {
+/// `resume`: the plan and finished steps of a stopped Swarm; planning is skipped and only the
+/// steps that did not finish run.
+pub async fn swarm(ctx: Arc<Ctx>, goal: String, history: Vec<Message>, claude_plan: bool, resume: Option<(Plan, HashMap<String, String>)>) -> Result<String> {
     let role = if claude_plan { "Claude Code plans, local agents build" } else { "orchestrator" };
     start_root(&ctx, "Swarm", role, &goal);
     let root = root_spec(&ctx, "Swarm", role);
-    let out = swarm_inner(&ctx, &root, &goal, &history, claude_plan).await;
+    let out = swarm_inner(&ctx, &root, &goal, &history, claude_plan, resume).await;
     (ctx.emit)(Event::AgentEnd {
         agent_id: root.id.clone(),
         ok: out.is_ok(),
@@ -125,7 +141,38 @@ pub async fn swarm(ctx: Arc<Ctx>, goal: String, history: Vec<Message>, claude_pl
     out
 }
 
-async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Message], claude_plan: bool) -> Result<String> {
+/// A note for the history of a stopped Swarm: what finished and what is left.
+pub fn progress_note(plan: &Plan, results: &HashMap<String, String>) -> String {
+    let mut out = String::from("Plan progress:\n");
+    for s in &plan.steps {
+        let status = match results.get(&s.id) {
+            Some(r) if !r.starts_with("FAILED") => format!("done: {}", clip(r, 600)),
+            Some(r) => clip(r, 300),
+            None => "not finished".into(),
+        };
+        out.push_str(&format!("- {} {} — {status}\n", s.id, s.title));
+    }
+    out
+}
+
+async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Message], claude_plan: bool, resume: Option<(Plan, HashMap<String, String>)>) -> Result<String> {
+    let (plan, results) = match resume {
+        Some((plan, mut results)) => {
+            phase(ctx, "plan", "Continuing the stopped plan");
+            results.retain(|_, r| !r.starts_with("FAILED"));
+            (ctx.emit)(Event::Plan { agent_id: root.id.clone(), plan: serde_json::to_value(&plan)? });
+            for id in results.keys() {
+                (ctx.emit)(Event::StepStatus { step_id: id.clone(), status: "done".into(), agent_id: None });
+            }
+            (plan, results)
+        }
+        None => (make_plan(ctx, root, goal, history, claude_plan).await?, HashMap::new()),
+    };
+    *ctx.swarm.lock().unwrap() = Some((plan.clone(), results.clone()));
+    run_plan(ctx, root, goal, claude_plan, plan, results).await
+}
+
+async fn make_plan(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Message], claude_plan: bool) -> Result<Plan> {
     // 1. Plan
     phase(ctx, "plan", if claude_plan { "Claude Code is planning the work for the local agents" } else { "Architect is designing the agent team" });
     let planner_model = if claude_plan { "Claude Code".to_string() } else { ctx.config.model_for("planner") };
@@ -150,7 +197,9 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
          (agents cannot see the conversation — include every detail they need: file paths, requirements, constraints). \
          Use depends_on to order steps; steps without dependencies on each other may run in parallel. \
          model_role: coder = writes/edits code, reasoner = design/analysis/debugging, fast = quick lookups/summaries, main = general. \
-         Simple goals need ONE step. Prefer fewer, larger steps. Write tasks in the user's language.\n\n\
+         Simple goals need ONE step. Prefer fewer, larger steps. Write tasks in the user's language. \
+         structure: the folder layout and conventions all agents follow. files: the files each step must change. \
+         check: a shell command that exits 0 only when the step is done (empty if there is none).\n\n\
          Workspace: {}\nFiles:\n{}\n\nRelevant skills agents can load with use_skill:\n{}\n\n{}",
         ctx.workspace.display(),
         workspace_overview(ctx),
@@ -160,8 +209,10 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
     let user = format!("Recent conversation:\n{}\n\nGoal:\n{}", history_digest(history), goal);
     let messages = [Message::system(sys), Message::user(user)];
     let plan_v = if claude_plan {
+        // Claude Code lays out the structure itself unless the user declines edits (or plan mode).
+        let scaffold = tools::approve(ctx, root, "claude_code", &json!({ "task": "Set up the folder structure and skeleton files, then plan the work", "allow_edits": true })).await;
         // If Claude Code declines or fails, the local Architect plans instead and the turn goes on.
-        match plan_with_claude(ctx, goal, history).await {
+        match plan_with_claude(ctx, goal, history, scaffold).await {
             Err(e) if !ctx.cancelled() => {
                 phase(ctx, "plan", &format!("Claude Code did not plan ({}); the local Architect takes over", clip(&e.to_string(), 200)));
                 agent::stream_json(&ctx, &planner_id, &ctx.config.model_for("planner"), &messages, plan_schema(), 0.2).await
@@ -190,7 +241,10 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
                     instructions: String::new(),
                     task: goal.into(),
                     depends_on: vec![],
+                    files: vec![],
+                    check: String::new(),
                 }],
+                structure: String::new(),
             }
         }
     };
@@ -198,13 +252,18 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
     if !plan.analysis.is_empty() {
         (ctx.emit)(Event::Token { agent_id: planner_id.clone(), text: plan.analysis.clone() });
     }
+    if !plan.structure.is_empty() {
+        (ctx.emit)(Event::Token { agent_id: planner_id.clone(), text: format!("\n\n**Structure**\n{}", plan.structure) });
+    }
     (ctx.emit)(Event::Plan { agent_id: root.id.clone(), plan: serde_json::to_value(&plan)? });
     (ctx.emit)(Event::AgentEnd { agent_id: planner_id, ok: true, summary: format!("{} steps", plan.steps.len()) });
+    Ok(plan)
+}
 
-    // 2. Execute the DAG
-    phase(ctx, "execute", &format!("Running {} agents", plan.steps.len()));
-    let mut results: HashMap<String, String> = HashMap::new();
-    let mut pending: Vec<Step> = plan.steps.clone();
+async fn run_plan(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, claude_plan: bool, plan: Plan, mut results: HashMap<String, String>) -> Result<String> {
+    // 2. Execute the DAG (steps already in `results` finished before a stop)
+    let mut pending: Vec<Step> = plan.steps.iter().filter(|s| !results.contains_key(&s.id)).cloned().collect();
+    phase(ctx, "execute", &format!("Running {} agents", pending.len()));
     let ids: Vec<String> = pending.iter().map(|s| s.id.clone()).collect();
     while !pending.is_empty() {
         if ctx.cancelled() {
@@ -225,7 +284,7 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
                     .filter_map(|d| results.get(d).map(|r| format!("## Result of step {d}\n{}", clip(r, 3500))))
                     .collect::<Vec<_>>()
                     .join("\n\n");
-                run_step_escalating(ctx.clone(), root.id.clone(), goal.to_string(), step.clone(), deps, claude_plan)
+                run_step_escalating(ctx.clone(), root.id.clone(), goal.to_string(), plan.structure.clone(), step.clone(), deps, claude_plan)
             });
             for (step, res) in batch.iter().zip(join_all(futs).await) {
                 let text = match res {
@@ -235,6 +294,7 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
                 };
                 results.insert(step.id.clone(), text);
             }
+            *ctx.swarm.lock().unwrap() = Some((plan.clone(), results.clone()));
         }
     }
     let report: String = plan
@@ -244,30 +304,42 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
         .collect::<Vec<_>>()
         .join("\n\n");
 
-    // 3. Verify & repair
+    // 3. Verify & repair. With Claude Code, it reviews the real diff; local agents apply the fixes
+    // and Claude Code only steps in for what is still broken after the last round.
     let mut review_notes = String::new();
     if ctx.config.permission_mode != "plan" {
-        for round in 0..ctx.config.verify_rounds() {
-            phase(ctx, "verify", &format!("Reviewer checking the work (round {})", round + 1));
-            let reviewer = AgentSpec {
-                id: format!("{}-review{}", root.id, round),
-                name: "Reviewer".into(),
-                role: "strict QA engineer who verifies work against the goal".into(),
-                model: ctx.config.model_for("judge"),
-                system_extra: "Inspect the actual files and run builds/tests with bash where possible. Do not modify files. \
-                    End your report with a line `VERDICT: PASS` or `VERDICT: FAIL`, followed by a numbered list of concrete issues to fix."
-                    .into(),
-                task: format!("Goal:\n{goal}\n\nWhat the agents report they did:\n{report}{review_notes}"),
-                tools: Some(tools::READ_ONLY.iter().map(|s| s.to_string()).chain(["bash".to_string()]).collect()),
-                depth: 1,
-                parent: Some(root.id.clone()),
-                primary: false,
+        let rounds = ctx.config.verify_rounds();
+        let mut passed = true;
+        let mut verdict = String::new();
+        for round in 0..rounds {
+            phase(ctx, "verify", &format!("{} checking the work (round {})", if claude_plan { "Claude Code is" } else { "Reviewer" }, round + 1));
+            let task = format!(
+                "Goal:\n{goal}\n\nProject structure:\n{}\n\nWhat the agents report they did (not verified):\n{report}{review_notes}\n\nActual changes on disk:\n{}",
+                if plan.structure.is_empty() { "(not specified)" } else { &plan.structure },
+                turn_changes(ctx)
+            );
+            let claude_verdict = if claude_plan { review_with_claude(ctx, &task).await.ok() } else { None };
+            verdict = match claude_verdict {
+                Some(v) => v,
+                None => {
+                    let reviewer = AgentSpec {
+                        id: format!("{}-review{}", root.id, round),
+                        name: "Reviewer".into(),
+                        role: "strict QA engineer who verifies work against the goal".into(),
+                        model: ctx.config.model_for("judge"),
+                        system_extra: REVIEW_RULES.into(),
+                        task: task.clone(),
+                        tools: Some(tools::READ_ONLY.iter().map(|s| s.to_string()).chain(["bash".to_string()]).collect()),
+                        depth: 1,
+                        parent: Some(root.id.clone()),
+                        primary: false,
+                    };
+                    agent::run_agent(ctx.clone(), reviewer, vec![Message::user(task)]).await?.text
+                }
             };
-            let task = reviewer.task.clone();
-            let verdict = agent::run_agent(ctx.clone(), reviewer, vec![Message::user(task)]).await?.text;
-            let passed = !verdict.to_uppercase().contains("VERDICT: FAIL");
+            passed = !verdict.to_uppercase().contains("VERDICT: FAIL");
             review_notes.push_str(&format!("\n\n## Review round {}\n{}", round + 1, clip(&verdict, 3000)));
-            if passed {
+            if passed || round + 1 == rounds && claude_plan {
                 break;
             }
             phase(ctx, "repair", "Fixer is addressing review issues");
@@ -276,8 +348,8 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
                 name: "Fixer".into(),
                 role: "senior engineer who resolves review findings".into(),
                 model: ctx.config.model_for("coder"),
-                system_extra: "Fix every issue listed by the reviewer. Verify your fixes.".into(),
-                task: format!("Goal:\n{goal}\n\nReviewer findings to fix:\n{verdict}"),
+                system_extra: "Fix every issue listed by the reviewer with edit_file/write_file, keeping to the project structure. Verify your fixes.".into(),
+                task: format!("Goal:\n{goal}\n\nProject structure:\n{}\n\nReviewer findings to fix:\n{verdict}", plan.structure),
                 tools: None,
                 depth: 1,
                 parent: Some(root.id.clone()),
@@ -286,6 +358,12 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
             let task = fixer.task.clone();
             let fixed = agent::run_agent(ctx.clone(), fixer, vec![Message::user(task)]).await?.text;
             review_notes.push_str(&format!("\n\n## Fixes round {}\n{}", round + 1, clip(&fixed, 3000)));
+        }
+        if !passed && claude_plan {
+            phase(ctx, "escalate", "Issues remain after review; Claude Code is fixing them");
+            let task = format!("A team of local agents worked on this goal and a review found issues they did not resolve. Fix them and verify.\n\nGoal:\n{goal}\n\nReview findings:\n{verdict}");
+            let out = claude_agent(ctx, format!("{}-claude-fix", root.id), Some(root.id.clone()), task).await;
+            review_notes.push_str(&format!("\n\n## Claude Code fixes\n{}", clip(&out.content, 3000)));
         }
     }
 
@@ -307,8 +385,8 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
         ctx,
         &synth,
         vec![
-            Message::system("You write the final response to the user for a team of agents. Summarize what was done (files changed, results, how to run/verify), give the answer they asked for, and flag open issues honestly. Use the user's language and Markdown. Don't invent work that isn't in the reports."),
-            Message::user(format!("User goal:\n{goal}\n\nAgent reports:\n{report}{review_notes}")),
+            Message::system("You write the final response to the user for a team of agents. Summarize what was done (files changed, results, how to run/verify), give the answer they asked for, and flag open issues honestly. Use the user's language and Markdown. The verified facts come from the file system and the check commands; where an agent report contradicts them, the facts win. Only name files listed there as changed, and never claim a check passed unless it says so."),
+            Message::user(format!("User goal:\n{goal}\n\nVerified facts:\n{}\n\nAgent reports:\n{report}{review_notes}", facts(ctx, &results))),
         ],
     )
     .await
@@ -316,15 +394,19 @@ async fn swarm_inner(ctx: &Arc<Ctx>, root: &AgentSpec, goal: &str, history: &[Me
 
 /// Ask Claude Code (read-only) for the plan. It can read the repo, so the steps name real files and
 /// are spelled out for small local models.
-async fn plan_with_claude(ctx: &Arc<Ctx>, goal: &str, history: &[Message]) -> Result<Value> {
+async fn plan_with_claude(ctx: &Arc<Ctx>, goal: &str, history: &[Message], scaffold: bool) -> Result<Value> {
+    let role = if scaffold { SCAFFOLD } else { "Inspect the code as needed, but do not edit anything." };
     let prompt = format!(
         "You are the Architect for a team of SMALL local models (4-8B parameters, running on CPU) that will do the actual \
-         coding in this repository. Inspect the code as needed, but do not edit anything. Each step is executed by a separate \
+         coding in this repository. {role} Each step is executed by a separate \
          local agent that cannot see this conversation or the other steps and has limited reasoning, so every task must be \
          precise and self-contained: exact file paths, the functions or sections to change, what the change is (include short \
          code snippets for anything non-obvious) and a command that verifies it. Prefer 1-6 steps that touch one or two files \
          each. Use depends_on to order steps. model_role: coder = writes/edits code, reasoner = analysis/debugging, \
-         fast = quick lookups, main = general. Write tasks in the user's language.\n\n\
+         fast = quick lookups, main = general. Write tasks in the user's language. In `structure`, describe the folder \
+         layout and conventions (where each kind of code goes, naming, module boundaries) every agent must follow. For each \
+         step, list in `files` the files it must change and in `check` a shell command that exits 0 only when the step is \
+         done (a focused build or test; empty only when nothing can be checked).\n\n\
          Your final message must be ONLY a JSON object, without prose or code fences, matching this JSON Schema:\n{}\n\n\
          Recent conversation:\n{}\n\nGoal:\n{}",
         plan_schema(),
@@ -333,7 +415,7 @@ async fn plan_with_claude(ctx: &Arc<Ctx>, goal: &str, history: &[Message]) -> Re
     );
     let (emit, turn_id) = (ctx.emit.clone(), ctx.turn_id.clone());
     let progress = move |detail: String| emit(Event::Phase { turn_id: turn_id.clone(), phase: "claude".into(), detail: format!("Claude Code · {detail}") });
-    let out = crate::claude::run(&ctx.config, &ctx.workspace, &prompt, false, &progress).await?;
+    let out = crate::claude::run(&ctx.config, &ctx.workspace, &prompt, scaffold, &progress).await?;
     if !out.ok {
         anyhow::bail!("Claude Code could not plan: {}", clip(&out.answer, 300));
     }
@@ -341,6 +423,102 @@ async fn plan_with_claude(ctx: &Arc<Ctx>, goal: &str, history: &[Message]) -> Re
         (Some(a), Some(b)) if b > a => Ok(serde_json::from_str(&out.answer[a..=b])?),
         _ => anyhow::bail!("Claude Code did not return a JSON plan"),
     }
+}
+
+const SCAFFOLD: &str = "You own the code organization. Before planning, set up the structure yourself: create the folders \
+    and skeleton files the work needs (module wiring such as mod declarations, exports and imports; types and data structures; \
+    function signatures with stub bodies such as todo!(), raise NotImplementedError or throw new Error('TODO'); manifest and \
+    config entries), so the project builds and every piece has an obvious home. Follow the conventions already in the repo. \
+    Do NOT implement the logic: the local agents fill in the stubs, each step completing one or two of your files.";
+
+const REVIEW_RULES: &str = "Inspect the actual files and run builds/tests with bash where possible. Do not modify files. \
+    Judge the actual changes, not the agents' reports: work they claim but that is not on disk is missing. \
+    End your report with a line `VERDICT: PASS` or `VERDICT: FAIL`, followed by a numbered list of concrete issues to fix, \
+    each naming the file and the exact change, precise enough for a small local model.";
+
+/// Claude Code reviews the turn read-only. Errors (limits, budget) fall back to the local reviewer.
+async fn review_with_claude(ctx: &Arc<Ctx>, task: &str) -> Result<String> {
+    let prompt = format!("You are the reviewer for a team of small local models that just worked in this repository, following a structure you designed. {REVIEW_RULES}\n\n{task}");
+    let (emit, turn_id) = (ctx.emit.clone(), ctx.turn_id.clone());
+    let progress = move |detail: String| emit(Event::Phase { turn_id: turn_id.clone(), phase: "claude".into(), detail: format!("Claude Code · {detail}") });
+    let out = crate::claude::run(&ctx.config, &ctx.workspace, &prompt, false, &progress).await?;
+    if !out.ok {
+        anyhow::bail!("Claude Code could not review: {}", clip(&out.answer, 300));
+    }
+    Ok(out.answer)
+}
+
+/// Diffs of the files the local agents changed this turn (Cognix checkpoints each one before the
+/// first write). Claude Code's own edits are not checkpointed, so they are not listed here.
+fn turn_changes(ctx: &Ctx) -> String {
+    let files = ctx.turn_files.lock().unwrap().clone();
+    if files.is_empty() {
+        return "(the local agents changed no files)".into();
+    }
+    let mut out = String::new();
+    for (path, before) in files {
+        let rel = path.strip_prefix(&ctx.workspace).unwrap_or(&path).display().to_string();
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        out.push_str(&tools::diff(&rel, before.as_deref().unwrap_or(""), &after));
+        if out.len() > 40_000 {
+            out = clip(&out, 40_000);
+            out.push_str("\n(diff truncated; read the files for the rest)");
+            break;
+        }
+    }
+    out
+}
+
+/// What the final answer may claim: files that really changed and how each step's check ended.
+fn facts(ctx: &Ctx, results: &HashMap<String, String>) -> String {
+    let files: Vec<String> = ctx.turn_files.lock().unwrap().iter().map(|(p, _)| p.strip_prefix(&ctx.workspace).unwrap_or(p).display().to_string()).collect();
+    let mut out = format!("Files changed by the local agents: {}\n", if files.is_empty() { "none".into() } else { files.join(", ") });
+    let mut ids: Vec<&String> = results.keys().collect();
+    ids.sort();
+    for id in ids {
+        let r = &results[id];
+        let status = if r.starts_with("FAILED") { "failed" } else { "done" };
+        let check = r.lines().rev().find(|l| l.starts_with("[check ")).unwrap_or("");
+        out.push_str(&format!("- step {id}: {status} {check}\n"));
+    }
+    out
+}
+
+fn snapshot(ctx: &Ctx, files: &[String]) -> Vec<Option<String>> {
+    files.iter().map(|f| std::fs::read_to_string(ctx.workspace.join(f)).ok()).collect()
+}
+
+/// The step's objective check, no model involved: its files changed and its check command passes.
+async fn gate(ctx: &Arc<Ctx>, agent_id: &str, step: &Step, before: &[Option<String>]) -> Result<String> {
+    if !step.files.is_empty() && snapshot(ctx, &step.files) == before {
+        anyhow::bail!("none of the files this step had to change were modified ({}). Apply the changes with write_file/edit_file.", step.files.join(", "));
+    }
+    let cmd = step.check.trim();
+    if cmd.is_empty() {
+        return Ok(String::new());
+    }
+    let spec = AgentSpec {
+        id: agent_id.into(),
+        name: "Check".into(),
+        role: String::new(),
+        model: String::new(),
+        system_extra: String::new(),
+        task: String::new(),
+        tools: Some(vec!["bash".into()]),
+        depth: 1,
+        parent: None,
+        primary: false,
+    };
+    let args = json!({ "command": cmd, "timeout_secs": 600 });
+    let call_id = uuid::Uuid::new_v4().to_string();
+    (ctx.emit)(Event::ToolCall { agent_id: agent_id.into(), call_id: call_id.clone(), name: "bash".into(), args: args.clone() });
+    let out = tools::execute(ctx, &spec, "bash", &args).await;
+    (ctx.emit)(Event::ToolResult { agent_id: agent_id.into(), call_id, ok: out.ok, output: clip(&out.content, 8000), diff: None });
+    if !out.ok {
+        let tail: String = out.content.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
+        anyhow::bail!("the check `{cmd}` failed:\n{tail}");
+    }
+    Ok(format!("\n\n[check `{cmd}` passed]"))
 }
 
 /// Run Claude Code as its own agent in the stream: one `claude_code` call, so approvals, live
@@ -379,14 +557,14 @@ pub async fn claude_agent(ctx: &Arc<Ctx>, id: String, parent: Option<String>, ta
 }
 
 /// With `escalate`, a step the local agent fails is retried once locally, then handed to Claude Code.
-async fn run_step_escalating(ctx: Arc<Ctx>, parent: String, goal: String, step: Step, deps: String, escalate: bool) -> Result<String> {
-    let mut last = match run_step(ctx.clone(), parent.clone(), goal.clone(), step.clone(), deps.clone(), 0, String::new()).await {
+async fn run_step_escalating(ctx: Arc<Ctx>, parent: String, goal: String, structure: String, step: Step, deps: String, escalate: bool) -> Result<String> {
+    let mut last = match run_step(ctx.clone(), parent.clone(), goal.clone(), structure.clone(), step.clone(), deps.clone(), 0, String::new()).await {
         Err(e) if escalate && e.to_string() != "cancelled" => e,
         r => return r,
     };
     phase(&ctx, "retry", &format!("{} failed; retrying locally", step.title));
-    let note = format!("\nA previous attempt at this step failed with: {}. Take a different approach.", clip(&last.to_string(), 500));
-    last = match run_step(ctx.clone(), parent.clone(), goal.clone(), step.clone(), deps.clone(), 1, note).await {
+    let note = format!("\nA previous attempt at this step failed with: {}\nTake a different approach.", clip(&last.to_string(), 2000));
+    last = match run_step(ctx.clone(), parent.clone(), goal.clone(), structure.clone(), step.clone(), deps.clone(), 1, note).await {
         Err(e) if e.to_string() != "cancelled" => e,
         r => return r,
     };
@@ -399,13 +577,17 @@ async fn run_step_escalating(ctx: Arc<Ctx>, parent: String, goal: String, step: 
         step.task,
         if deps.is_empty() { String::new() } else { format!("\nResults from earlier steps:\n{deps}") }
     );
+    let task = if step.check.trim().is_empty() { task } else { format!("{task}\n\nThe step is done when `{}` exits 0.", step.check.trim()) };
     let id = format!("{}-{}-claude", parent, crate::skills::slug(&step.id));
-    let out = claude_agent(&ctx, id, Some(parent), task).await;
-    (ctx.emit)(Event::StepStatus { step_id: step.id.clone(), status: if out.ok { "done" } else { "failed" }.into(), agent_id: None });
-    if out.ok { Ok(out.content) } else { Err(anyhow::anyhow!(out.content)) }
+    // Files the local attempts may have changed already count as the baseline for Claude's attempt.
+    let before = snapshot(&ctx, &step.files);
+    let out = claude_agent(&ctx, id.clone(), Some(parent), task).await;
+    let r = if out.ok { gate(&ctx, &id, &step, &before).await.map(|c| format!("{}{c}", out.content)) } else { Err(anyhow::anyhow!(out.content)) };
+    (ctx.emit)(Event::StepStatus { step_id: step.id.clone(), status: if r.is_ok() { "done" } else { "failed" }.into(), agent_id: None });
+    r
 }
 
-async fn run_step(ctx: Arc<Ctx>, parent: String, goal: String, step: Step, deps: String, attempt: usize, note: String) -> Result<String> {
+async fn run_step(ctx: Arc<Ctx>, parent: String, goal: String, structure: String, step: Step, deps: String, attempt: usize, note: String) -> Result<String> {
     (ctx.emit)(Event::StepStatus { step_id: step.id.clone(), status: "running".into(), agent_id: None });
     let mut id = format!("{}-{}", parent, crate::skills::slug(&step.id));
     if attempt > 0 {
@@ -418,21 +600,29 @@ async fn run_step(ctx: Arc<Ctx>, parent: String, goal: String, step: Step, deps:
         model: ctx.config.model_for(if step.model_role.is_empty() { "main" } else { &step.model_role }),
         system_extra: step.instructions.clone(),
         task: format!(
-            "Overall goal (for context): {goal}\n\nYour step — {}:\n{}\n{}{note}",
+            "Overall goal (for context): {goal}\n\nYour step — {}:\n{}\n{}{}{}{}{note}",
             step.title,
             step.task,
-            if deps.is_empty() { String::new() } else { format!("\nResults from earlier steps:\n{deps}") }
+            if deps.is_empty() { String::new() } else { format!("\nResults from earlier steps:\n{deps}") },
+            if structure.trim().is_empty() { String::new() } else { format!("\nProject structure (set by the Architect; follow it, and don't add files or folders outside it):\n{}\n", structure.trim()) },
+            if step.files.is_empty() { String::new() } else { format!("\nFiles you must change: {}\n", step.files.join(", ")) },
+            if step.check.trim().is_empty() { String::new() } else { format!("\nYou are done when `{}` exits 0. Run it with bash before finishing.\n", step.check.trim()) },
         ),
         tools: None,
         depth: 1,
         parent: Some(parent),
         primary: false,
     };
-    (ctx.emit)(Event::StepStatus { step_id: step.id.clone(), status: "running".into(), agent_id: Some(id) });
+    (ctx.emit)(Event::StepStatus { step_id: step.id.clone(), status: "running".into(), agent_id: Some(id.clone()) });
     let task = spec.task.clone();
+    let before = snapshot(&ctx, &step.files);
     let r = agent::run_agent(ctx.clone(), spec, vec![Message::user(task)]).await;
+    let r = match r {
+        Ok(o) => gate(&ctx, &id, &step, &before).await.map(|c| format!("{}{c}", o.text)),
+        Err(e) => Err(e),
+    };
     (ctx.emit)(Event::StepStatus { step_id: step.id.clone(), status: if r.is_ok() { "done" } else { "failed" }.into(), agent_id: None });
-    r.map(|o| o.text)
+    r
 }
 
 const PERSONAS: &[(&str, &str)] = &[
